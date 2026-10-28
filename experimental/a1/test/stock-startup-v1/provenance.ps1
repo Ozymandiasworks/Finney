@@ -8,14 +8,21 @@ function Resolve-StockPath([string]$value, [string]$lab, [bool]$directory) {
   Assert-Stock ($value -cmatch '^[A-Z]:\\' -and $value.Length -le 1024) 'INVALID_STOCK_PATH'
   $full = [IO.Path]::GetFullPath($value)
   Assert-Stock ($full -ceq $value -and $full.StartsWith("$lab\", [StringComparison]::Ordinal)) 'STOCK_PATH_ESCAPE'
+  $componentLengths = [Collections.Generic.Stack[int]]::new()
+  $root = [IO.Path]::GetPathRoot($full)
   $current = $full
-  while ($current -and $current -ne [IO.Path]::GetPathRoot($current)) {
+  while ($current -and $current -ne $root) {
+    $componentLengths.Push($current.Length)
+    $current = [IO.Path]::GetDirectoryName($current)
+  }
+  $componentLengths.Push($root.Length)
+  foreach ($length in $componentLengths) {
+    $current = $full.Substring(0, $length)
     Assert-Stock (Test-Path -LiteralPath $current) 'STOCK_PATH_MISSING'
     $entry = Get-Item -LiteralPath $current -Force -ErrorAction Stop
     Assert-Stock (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'STOCK_REPARSE_PATH'
-    $current = [IO.Path]::GetDirectoryName($current)
+    Assert-Stock ($entry.PSIsContainer -eq ($current -ne $full -or $directory)) 'STOCK_PATH_TYPE'
   }
-  Assert-Stock ((Get-Item -LiteralPath $full -Force).PSIsContainer -eq $directory) 'STOCK_PATH_TYPE'
   return $full
 }
 

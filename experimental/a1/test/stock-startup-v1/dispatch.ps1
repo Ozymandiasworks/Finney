@@ -25,14 +25,20 @@ function Hash-Bytes([byte[]]$bytes) {
 function Check-Path([string]$value, [bool]$directory) {
   $full = [IO.Path]::GetFullPath($value)
   Require ($full.StartsWith("$lab\", [StringComparison]::OrdinalIgnoreCase) -or $full -eq $lab) 'OUTSIDE_LAB'
+  $componentLengths = [Collections.Generic.Stack[int]]::new()
+  $root = [IO.Path]::GetPathRoot($full)
   $current = $full
-  while ($current -and $current -ne 'C:\') {
-    $entry = Get-Item -LiteralPath $current -Force
-    Require (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'REPARSE_PATH'
+  while ($current -and $current -ne $root) {
+    $componentLengths.Push($current.Length)
     $current = [IO.Path]::GetDirectoryName($current)
   }
-  $entry = Get-Item -LiteralPath $full -Force
-  Require ($entry.PSIsContainer -eq $directory) 'WRONG_PATH_TYPE'
+  $componentLengths.Push($root.Length)
+  foreach ($length in $componentLengths) {
+    $current = $full.Substring(0, $length)
+    $entry = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+    Require (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'REPARSE_PATH'
+    Require ($entry.PSIsContainer -eq ($current -ne $full -or $directory)) 'WRONG_PATH_TYPE'
+  }
   return $full
 }
 

@@ -34,7 +34,11 @@ function Read-StockBoundRecord([string]$file, [string]$hash, [string]$lab) {
   $null = Resolve-StockPath $file $lab $false
   Assert-Stock ($hash -cmatch '^[a-f0-9]{64}$' -and (Get-Item -LiteralPath $file).Length -le 1048576) 'STOCK_RECORD_LIMIT'
   Assert-Stock ((Get-StockHash $file) -ceq $hash) 'STOCK_RECORD_CHANGED'
-  return ([IO.File]::ReadAllText($file) | ConvertFrom-Json)
+  $jsonArguments = @{}
+  if ((Get-Command 'Microsoft.PowerShell.Utility\ConvertFrom-Json' -CommandType Cmdlet).Parameters.ContainsKey('DateKind')) {
+    $jsonArguments.DateKind = 'String'
+  }
+  return ([IO.File]::ReadAllText($file) | Microsoft.PowerShell.Utility\ConvertFrom-Json @jsonArguments)
 }
 
 function Get-StockLayout {

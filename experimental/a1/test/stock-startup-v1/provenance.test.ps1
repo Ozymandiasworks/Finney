@@ -65,7 +65,7 @@ function Read-PathOrderDefinitions([string]$file, [string]$assertionName, [strin
 
 function Read-PathOrderValidators {
   return @(
-    (Read-PathOrderDefinitions "$PSScriptRoot\provenance.ps1" 'Assert-Stock' 'Resolve-StockPath' 'bacc29bf1a73f1555d3728f7755aa2c12e3dea1700cab81f8d8d2b87c66f84f5'),
+    (Read-PathOrderDefinitions "$PSScriptRoot\provenance.ps1" 'Assert-Stock' 'Resolve-StockPath' '0a895afadb79e2156c743487705268bc61da27c6ea003cf54df7a8f2aadc3a1b'),
     (Read-PathOrderDefinitions "$PSScriptRoot\dispatch.ps1" 'Require' 'Check-Path' 'e658de01bfb2a64ea4731067f642f0f0da54b59263d39f8e43c5103c241fcdc4')
   )
 }

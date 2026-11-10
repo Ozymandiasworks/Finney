@@ -66,10 +66,17 @@ promise deterministic memory zeroization in JavaScript/native garbage collectors
 Ciphertext artifacts remain on disk, but this client supplies no private-state
 export, restart restoration or durable recovery mechanism.
 
-## One future focused native regression
+## Focused native regression provenance
 
-No regression execution is claimed by these source files. The single test creates
-two independently provisioned clients with separate fresh artifact roots, pins their
+The core native fixture ran on 2026-11-10 at 18:17Z against native-core commit
+`a4095fd0bf26117b6250e692c600216d9797169a`: 1 test, 1 pass, 0 fail, 0 skip and
+0 cancelled. Its evidence is preserved outside this repository, under the workspace
+parent at `FINNEY_CONTROL/REPORTS/BUILDER/2026-11-10_TWO_CLIENT_SESSION_V3_NATIVE_FIXTURE_02_V1.md`.
+Earlier source-only and future-run labels describe the historical pre-run state.
+This result covers the core fixture, not the preparation adapter below.
+
+The single test creates two independently provisioned clients with separate fresh
+artifact roots, pins their
 generated public identities, delivers A's native PreKey message to B and B's native
 Whisper reply to A, checks exact reopened artifacts and committed marker behavior,
 rejects tampering/replay, and injects a post-write sender failure. The final assertion
@@ -98,8 +105,9 @@ It does not acquire retained A1 profiles or run broad compatibility/GUI tests.
 The 2026-11-10 read-only installed-source query confirmed PreKey=3, Whisper=2 and
 the four native session signatures, including the mandatory local address argument.
 `ProtocolAddress.name()`, `toString()` and construction follow existing repository
-usage; this increment has not executed those calls. The query supplied declaration/
-source evidence without importing or executing the native library.
+usage. At the time of that pre-run query, this increment had not executed those calls.
+The query itself supplied declaration/source evidence without importing or executing
+the native library; the subsequent native fixture result is recorded above.
 
 The unchanged host `relay_pb.js` raw SHA-256 is
 `c1a5d30cd8a760f03415f27f31336b09fa1faa1f5dbd3997fb2edde26b8ed800`.
@@ -110,11 +118,50 @@ produces the latter exact hash. The test allowlists these two raw hashes only; i
 does not normalize arbitrary files or infer runtime success from source equivalence.
 No reused source file was modified to reconcile that difference.
 
+## Trusted peer preparation adapter
+
+`createPeerPreparationAdapter({ sender, recipient })` accepts two distinct,
+already-bound endpoints from trusted main-process fixture bootstrap. It creates no
+clients, binds no peers and accesses no keys. Plain Node is allowed for pure tests;
+an exposed Electron `process.type` must be `browser`. The frozen public surface is
+only `prepare(text)` and `close()`.
+
+Before invoking either endpoint, `prepare(text)` rejects empty, nonprimitive or
+malformed Unicode text, text over 1024 UTF-16 units, or text over 1024 UTF-8 bytes
+with `INVALID_REQUEST`. It then awaits sender preparation, reopens that sender's
+committed artifact, checks the bounded record and packet, copies the ciphertext,
+and awaits recipient receipt. Native types 3 and 2 alone are admitted. The artifact
+ID is the sender's context-bound ID, not a recomputed plaintext or ciphertext hash.
+Only an exact plaintext match releases
+`{ ok: true, artifactId, ciphertextBytes, verified: true }`; no plaintext, packet,
+endpoint, key, state or counter is exposed by the adapter.
+
+There is one pending preparation and no queue. At most 20 local attempts are
+admitted while open, including invalid input and busy refusals; exhausted adapters
+return `LIMIT` before endpoint calls. Concurrent attempts return `BUSY`.
+Refusals resolve only `{ ok: false, code }` with one of those fixed codes or `CLOSED`.
+Any pipeline failure or mismatch after invoking sender preparation permanently
+closes the pair and returns `CLOSED`, with no raw endpoint error, retry, rollback or
+fresh encryption. `close()` closes admission immediately. If a stage is pending,
+both underlying closes wait until it settles; no later stage or success metadata
+can escape after closure. Cleanup attempts both synchronous closes, swallows their
+private failures, drops endpoint references and never reopens the adapter.
+
+The new `test/preparation-adapter.test.js` is one focused pure Node test using only
+endpoint doubles. It passed once on 2026-11-10 at 18:39Z using Node v24.19.0:
+1 test, 1 pass, 0 failures, 0 skipped and 0 cancelled. It covers metadata and byte-copy
+boundaries, input and attempt limits, terminal pipeline failures, and deferred
+cleanup during every awaited stage. Doubles provide no native cryptography proof.
+GUI integration remains pending. Fixture identity pins do not authenticate an
+actual person; an in-process verified preparation is not external delivery, and
+this adapter adds no persistence, durable recovery or new trust mechanism.
+
 ## Integration limits
 
 The existing relay `Message` encryption enum has no accepted mapping for native
 Signal type/session metadata. These bytes must not be placed under EphemeralDH
 scheme 1 or an invented scheme 2. Relay integration still needs an explicit compatible
-mapping and a real contact-to-messaging-key trust policy. The targeted review of this
-changed trust/state boundary and the authorized focused native result remain required
-before packaged/UI integration or reliance. This increment closes no alpha/product gate.
+mapping and a real contact-to-messaging-key trust policy. The core native fixture
+result above does not replace targeted review of the adapter's changed trust/state
+boundary or authorize packaged/UI integration or reliance. This increment closes
+no alpha/product gate.

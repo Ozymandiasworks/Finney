@@ -1,6 +1,5 @@
 const DOCUMENT_URL = 'finney-local-prep://app/index.html'
 const CHANNEL = 'finney:local-preparation:prepare'
-const LABEL = 'finney-local-message-preparation-v1'
 const BASE = 'C:\\FinneyA1Lab\\local-message-preparation'
 const MAX_CALLS = 20
 const MAX_BYTES = 1024 * 1024
@@ -91,13 +90,19 @@ function requestAllowed(url, method, type) {
   return method === 'GET' && Object.hasOwn(ASSETS, url) && ASSETS[url][2] === type
 }
 
-function createPreparation({ getWindow, receiver, store }) {
+function createPreparation({ getWindow, adapter }) {
   let calls = 0
   let pending = false
   let closing = false
   const failure = code => ({ ok: false, code })
+  function close() {
+    closing = true
+    const ownedAdapter = adapter
+    adapter = null
+    try { if (ownedAdapter) ownedAdapter.close() } catch (_) {}
+  }
   return Object.freeze({
-    close() { closing = true; receiver = null; store = null },
+    close,
     async prepare(event, request) {
       if (closing) return failure('CLOSED')
       if (!admittedSender(event, getWindow())) return failure('DENIED')
@@ -106,41 +111,26 @@ function createPreparation({ getWindow, receiver, store }) {
       if (pending) return failure('BUSY')
       if (!validRequest(request)) return failure('INVALID_REQUEST')
       pending = true
-      let plaintext, sealed, ciphertext, reopened, opened
       try {
-        plaintext = Buffer.from(request.text, 'utf8')
-        sealed = await receiver.getPublicKey().seal(plaintext, LABEL)
+        const result = await adapter.prepare(request.text)
         if (closing) return failure('CLOSED')
-        if (!(sealed instanceof Uint8Array) || sealed.length < 1 || sealed.length > MAX_BYTES) {
-          return failure('PREPARATION_FAILED')
+        if (result?.ok === false && ['BUSY', 'LIMIT', 'INVALID_REQUEST'].includes(result.code)) {
+          return failure(result.code)
         }
-        ciphertext = Buffer.from(sealed)
-        const artifactId = await store.put(ciphertext)
-        if (closing) return failure('CLOSED')
-        if (typeof artifactId !== 'string' || !/^[0-9a-f]{64}$/.test(artifactId)) {
-          return failure('PREPARATION_FAILED')
+        if (result?.ok !== true || result.verified !== true ||
+            typeof result.artifactId !== 'string' || !/^[0-9a-f]{64}$/.test(result.artifactId) ||
+            !Number.isInteger(result.ciphertextBytes) || result.ciphertextBytes < 1 ||
+            result.ciphertextBytes > MAX_BYTES) {
+          close()
+          return failure('CLOSED')
         }
-        reopened = await store.get(artifactId)
-        if (closing) return failure('CLOSED')
-        if (!Buffer.isBuffer(reopened) || !reopened.equals(ciphertext)) {
-          return failure('PREPARATION_FAILED')
-        }
-        opened = await receiver.open(reopened, LABEL)
-        if (closing) return failure('CLOSED')
-        if (!(opened instanceof Uint8Array) || opened.length !== plaintext.length ||
-            !plaintext.equals(opened)) return failure('PREPARATION_FAILED')
-        return { ok: true, artifactId, ciphertextBytes: ciphertext.length, verified: true }
-      } catch { return failure('PREPARATION_FAILED') }
-      finally {
-        for (const bytes of [plaintext, opened]) {
-          if (bytes instanceof Uint8Array) bytes.fill(0)
-        }
-        pending = false
-      }
+        return { ok: true, artifactId: result.artifactId, ciphertextBytes: result.ciphertextBytes, verified: true }
+      } catch { close(); return failure('CLOSED') }
+      finally { pending = false }
     },
   })
 }
 
-module.exports = { DOCUMENT_URL, CHANNEL, LABEL, BASE, MAX_CALLS, MAX_BYTES, CSP,
+module.exports = { DOCUMENT_URL, CHANNEL, BASE, MAX_CALLS, MAX_BYTES, CSP,
   ASSETS, validText, validRequest, admittedSender, requestAllowed, createPreparation,
   captureConfiguredPreferences, createReadinessEvidence }

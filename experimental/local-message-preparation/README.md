@@ -4,14 +4,22 @@ Separate Windows x64 lab prototype under experimental only. It is not activated 
 Production Gate 1 remains blocked. Execution requires a bounded authorization and the admitted
 offline lab. No real identities, funds, wallet data or secrets belong here.
 
+The peer-backed window integration is source-only and pending boundary review. Its
+new build and packaged runtime have not been executed. Earlier same-key window,
+native-core and pure-adapter results below have separate scopes and do not qualify
+this integration. A future package requires a fresh build ID and exact manifest.
+
 ## Behavior and limits
 
 Launch the packaged FinneyLocalPreparation.exe with **no application arguments** in the
 existing admitted standard-account offline lab. No configurable network/profile/recipient exists.
-The window accepts short synthetic text and offers Prepare locally. One fresh in-memory
-libsignal receiver seals bytes under finney-local-message-preparation-v1. Main stores those
-exact bytes, reopens and compares them, opens the reopened bytes and compares the plaintext.
-Only artifact ID, ciphertext length and a local verification flag cross IPC. The input is cleared.
+The window accepts short synthetic text and offers Prepare locally. Main now bootstraps two
+independent volatile Signal clients with distinct synthetic device-1 addresses and artifact
+stores. It captures each generated public identity pin independently before exchanging either
+bundle, then binds both clients. The unchanged peer preparation adapter prepares at the sender,
+reopens its committed exact ciphertext and passes a copy to the recipient. Only an exact match
+between recipient plaintext and input releases artifact ID, ciphertext length and a local
+verification flag across IPC. The existing preload, renderer, input clearing and history stay unchanged.
 
 Prepared in this window retains at most 20 successful artifact references in renderer memory/DOM.
 Each row shows its sequence, full artifact ID, ciphertext byte count and Verified locally at
@@ -20,21 +28,34 @@ The separate submission-attempt counter counts actual local bridge calls, not th
 quota; LIMIT or CLOSED disables further submissions without inflating that counter to 20.
 No input text is retained in history. The list is temporary and disappears on close. Its verification
 label records the preparation-time comparison only, not current disk integrity, recovery, delivery,
-an authenticated session or a durable outbox. Nothing is sent; closing loses the receiver key.
+authentication of a person or a durable outbox. Nothing leaves the process; closing loses both
+clients' private session state.
 
-This is a local native API and storage experiment. There is no authenticated Signal session,
-send/delivery operation, stamp, wallet, transport, recovery protocol or spending authority.
-The key is never serialized. Closing loses it; retained artifacts are not recoverable in a new run.
-Failures preserve partial ciphertext and produce fixed codes only. No automatic retry or cleanup.
+This is a local native API and storage experiment with two synthetic clients in one main process.
+Fixture pins bind generated keys, not actual people, contacts or wallet addresses. There is no
+external send/delivery operation, stamp, wallet, transport, recovery protocol or spending authority.
+Private keys and session records remain in main-owned volatile state; no private-state export or
+disk persistence is added. Retained ciphertext is not recoverable by a fresh run. Failures preserve
+partial ciphertext and produce fixed codes only. There is no automatic retry, rollback or deletion.
+
+The trusted bootstrap owns endpoint cleanup until both creations and bindings finish. Closing
+admission during any awaited bootstrap step waits for that step to settle before closing either
+endpoint, because core close refuses pending work. Both closes are attempted even if one throws.
+After ownership transfers, the unchanged adapter handles deferred cleanup during preparation.
+Shutdown or a terminal pipeline fault releases no late success and never reopens the pair.
 
 Main and sandbox preload independently enforce 20 calls (including invalid admitted calls),
 one in flight without a queue, well-formed Unicode and both 1,024-code-unit and 1,024-byte limits.
 Main validates the live owned contents, exact current parentless frame and exact document URL.
 The only channel is finney:local-preparation:prepare. The only bridge operation is prepare(text).
-Failure codes are CLOSED, DENIED, LIMIT, BUSY, INVALID_REQUEST and PREPARATION_FAILED.
+Main checks authorization before counting and exact request descriptors before invoking the adapter.
+Its budget counts busy and invalid admitted requests; only admitted valid nonbusy calls reach the
+adapter's separate defensive budget. One request is not counted twice within either budget.
+Main returns fixed CLOSED, DENIED, LIMIT, BUSY or INVALID_REQUEST records. The unchanged preload
+also retains PREPARATION_FAILED for bridge errors or invalid responses.
 The renderer uses textContent; no input is placed in logs, metadata or general storage.
-Plaintext byte buffers are cleared best-effort. JavaScript strings, native memory, paging and
-forensic erasure are not covered by that cleanup.
+Reference cleanup does not promise native cancellation, deterministic memory zeroization,
+JavaScript-string erasure, paging cleanup or forensic erasure.
 
 ## Fixed boundary
 
@@ -48,7 +69,10 @@ does inspect A1 boundary metadata; it does not run private-state smoke or modify
 Every launch exclusively creates runs\<random-32-lowercase-hex>\chromium and sibling artifacts.
 Existing runs and partial state are never reused, reset, deleted or repaired. The fixed inspector
 checks ancestors, local NTFS, owner/ACL/reparse state and active outbound denial before creation,
-then the exact new tree before native loading. Missing base/parents, denied reads or provider
+then the exact empty new tree before native loading. Only after that unchanged inspection does
+main create distinct artifacts\client-a and artifacts\client-b subroots for the pair. Both use
+xec-regtest context and their corresponding fixed client-a/client-b artifact profile.
+Missing base/parents, denied reads or provider
 errors refuse startup. The retained phase is for later bounded evidence collection only.
 Its inherited Chromium network-service exception is limited to actual Cache, Network and
 Shared Dictionary subtrees; the artifact tree and its granting ancestors receive no exception.
@@ -78,8 +102,10 @@ These commands are documentation, not execution approval. The Node native smoke 
 do not repeat it. A new packaged Electron native check is distinct.
 
 The builder uses installed Electron 44.3.0 and the exact observed libsignal-client 0.102.1
-package, entry and Windows x64 native binary hashes. It discovers only that package's installed
-runtime dependency closure (only Windows x64 prebuilds), preserves the installed relative layout and validates declared ranges.
+package, entry and Windows x64 native binary hashes. It explicitly includes the already locked
+google-protobuf 3.19.1 package, with observed manifest and runtime-entry pins, because the unchanged
+generated relay payload imports it. It discovers only those packages' installed runtime dependency
+closures (only Windows x64 prebuilds), preserves their installed relative layout and validates ranges.
 A missing optional/peer package currently refuses rather than guessing a replacement.
 No npm/yarn install, native rebuild, dependency upgrade or publishing is performed. Effective OS
 outbound denial remains required even for offline packaging. electron-builder and semver must
@@ -89,7 +115,16 @@ Output: dist/local-message-preparation/builds/<build-id>/{application,package,pa
 The executable is FinneyLocalPreparation.exe, with a distinct application ID and existing restrictive
 fuses. All native dependency files are unpacked under their original node_modules layout.
 The manifest hashes staged inputs, discovered manifests, executable, ASAR and every packaged file.
-Build refuses if the unpacked closure differs. Actual closure availability, packager exclusions,
+The four unchanged peer core/adapter files, three supporting Signal profile/bundle/store files,
+and generated relay_pb.js are staged at their original relative paths with exact raw source pins.
+Pins require those reviewed bytes, including line endings; an old guest CRLF copy is not substituted
+for the pinned host relay source. The explicit AsarPackager route still compiles every staged file
+without pruning; source/archive/unpacked comparisons and the existing runtime/fuse guards remain.
+No dependency manifest or lockfile changes are made.
+
+Build refuses if the unpacked closure differs. The new peer-backed build is unexecuted and must
+produce a fresh package-hashes.json covering its actual source and runtime closure. The old V4
+manifest and archive below cannot identify this new package. Actual closure availability, packager exclusions,
 native dependency/ASAR resolution and Electron ABI were exercised only by the recorded V4 build
 and single synthetic operation below; that evidence does not generalize to other packages or faults.
 
@@ -99,10 +134,13 @@ It does not inject renderer scripts or add a privileged test IPC. Five-minute ti
 overflow is inconclusive; timeout preserves the process for inspection and never kills it.
 Its readiness line is application metadata, not independent boundary or positive-UI evidence.
 
-## Eight finite validation groups
+## Historical contract evidence and remaining validation groups
 
-The eight existing mock/source contract tests passed in one earlier pinned Node v24.19.0 guest run
-(8 tests, 0 failures). They use injected doubles and do not prove native/packaged/provider behavior.
+The eight earlier same-key mock/source contract tests passed in a pinned Node v24.19.0 guest run
+(8 tests, 0 failures). Their stale backend fixtures/assertions are now adapted to the trusted adapter
+and have not been rerun for this integration. They use injected doubles and do not prove native,
+packaged or provider behavior. The seal/open sequences in the historical descriptions below refer
+to that earlier backend, not the current peer preparation pipeline.
 The requirements below include unexecuted scenarios; they are not eight completed qualification groups.
 Existing artifact-store and native results retain their original scope.
 
@@ -132,7 +170,7 @@ Existing artifact-store and native results retain their original scope.
 
 ## Recorded evidence and readiness telemetry
 
-The preserved V4 build 4bb64e62154f87cdd259ece1545cd054 exited 0 with 419 archive entries,
+The preserved historical same-key V4 build 4bb64e62154f87cdd259ece1545cd054 exited 0 with 419 archive entries,
 408 unpacked files and all source hashes matching. Its manifest SHA-256 is
 0323fd50583305e34e2439b710822d825d119f9d142ae5dc1fe09b73e7b48344.
 One packaged synthetic hi operation produced a 51-byte encrypted artifact, reported local comparison
@@ -175,3 +213,27 @@ renderer source with a small DOM/bridge double through success A, a fixed-code f
 It checks retained ordered metadata, cleared inputs including markup-looking text, actual attempt
 counts, single-pending behavior and truthful early LIMIT/CLOSED exhaustion. This mock evidence does
 not establish native encryption, persistence, delivery, packaged behavior or effective isolation.
+
+## Peer integration evidence boundaries
+
+The unchanged two-client native core fixture passed once on 2026-11-10 at 18:17Z against
+commit a4095fd0bf26117b6250e692c600216d9797169a (1 test, 1 pass, 0 fail, skip or cancel).
+Its evidence remains outside this repository in the workspace parent at
+FINNEY_CONTROL/REPORTS/BUILDER/2026-11-10_TWO_CLIENT_SESSION_V3_NATIVE_FIXTURE_02_V1.md.
+The unchanged pure preparation-adapter test passed once at 18:39Z on the same date under
+Node v24.19.0 (1 test, 1 pass, 0 fail, skip or cancel). That test uses endpoint doubles and
+does not provide native cryptography evidence. Neither result exercised this window integration.
+
+The new focused pure integration test passed once on 2026-11-10 at 19:16Z under
+Node v24.19.0: 1 test, 1 pass, 0 failures, skips or cancellations. All six changed
+JavaScript files passed one syntax check each. No repair or test rerun was needed.
+This is host mock evidence only; the adapted historical contract suite remains unexecuted.
+
+    node --test --test-reporter=tap experimental/local-message-preparation/test/peer-window.test.js
+
+This single case imports only the pure bootstrap, policy and adapter plus Node test utilities.
+Endpoint doubles cover independent addresses/stores and copied pins before binding, authorized
+main-frame/request admission, metadata-only success, limits, terminal failure, and shutdown during
+each awaited creation, binding and preparation stage. It imports no client, native package,
+profile, filesystem store or Electron application. Packaged/UI/native execution, actual recovery,
+effective isolation and independent boundary review remain separate and pending.

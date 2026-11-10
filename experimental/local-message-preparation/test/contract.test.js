@@ -15,42 +15,20 @@ function fixture(fault) {
   const contents = { mainFrame: frame, isDestroyed: () => false, getURL: () => policy.DOCUMENT_URL }
   const window = { webContents: contents, isDestroyed: () => false }
   const event = { sender: contents, senderFrame: frame }
-  let saved, plaintext, reopened
-  const receiver = {
-    getPublicKey: () => ({
-      seal(bytes, label) {
-        trace.push('seal')
-        assert.equal(label, policy.LABEL)
-        plaintext = Buffer.from(bytes)
-        if (fault === 'seal') throw Error('synthetic seal fault')
-        return fault === 'oversized' ? Buffer.alloc(1048577) : Buffer.from('opaque synthetic bytes')
-      },
-    }),
-    open(bytes, label) {
-      trace.push('open')
-      assert.equal(label, policy.LABEL)
-      assert.equal(bytes, reopened)
-      if (fault === 'open') throw Error('synthetic open fault')
-      return fault === 'plaintext' ? Buffer.from('different') : Buffer.from(plaintext)
+  let closes = 0
+  const adapter = {
+    prepare(text) {
+      trace.push('prepare')
+      assert.equal(typeof text, 'string')
+      if (fault === 'throw') throw Error('synthetic adapter fault')
+      if (fault === 'closed') return { ok: false, code: 'CLOSED' }
+      return { ok: true, artifactId: id, ciphertextBytes: fault === 'malformed' ? 0 : 3, verified: true }
     },
+    close() { closes += 1 },
   }
-  const store = {
-    put(bytes) {
-      trace.push('put')
-      saved = Buffer.from(bytes)
-      if (fault === 'put') throw Error('synthetic storage fault')
-      return id
-    },
-    get() {
-      trace.push('get')
-      if (fault === 'get') throw Error('synthetic reopen fault')
-      reopened = fault === 'compare' ? Buffer.from('tampered') : Buffer.from(saved)
-      return reopened
-    },
-  }
-  return { trace, frame, contents, window, event, receiver, store,
-    prepare: policy.createPreparation({ getWindow: () => window, receiver, store }),
-    saved: () => saved }
+  return { trace, frame, contents, window, event, adapter,
+    prepare: policy.createPreparation({ getWindow: () => window, adapter }),
+    closes: () => closes }
 }
 
 function preload(invoke) {
@@ -66,31 +44,29 @@ function preload(invoke) {
   return exposed
 }
 
-test('1 contract only: fixed native call and package declaration; actual native/ABI evidence separate', () => {
+test('1 contract only: fixed peer wiring and package declaration; actual native/ABI evidence separate', () => {
   assert.equal(JSON.parse(source('app/package.json')).dependencies['@signalapp/libsignal-client'], '0.102.1')
-  assert.equal(policy.LABEL, 'finney-local-message-preparation-v1')
-  assert.match(source('app/main.js'), /PrivateKey\.generate\(\)/)
-  assert.equal((source('app/main.js').match(/PrivateKey\.generate\(\)/g) || []).length, 1)
+  assert.match(source('app/main.js'), /require\('\.\.\/\.\.\/two-client-session\/client'\)/)
+  assert.match(source('app/main.js'), /createPeerBootstrap/)
+  assert.doesNotMatch(source('app/main.js'), /PrivateKey\.generate\(\)/)
 })
 
-test('2 injected contract: exact seal/put/get/open sequence returns metadata only', async () => {
+test('2 injected contract: trusted adapter returns metadata only', async () => {
   const f = fixture()
   const result = await f.prepare.prepare(f.event, { version: 1, text: 'synthetic text' })
-  assert.deepEqual(f.trace, ['seal', 'put', 'get', 'open'])
-  assert.deepEqual(result, { ok: true, artifactId: id, ciphertextBytes: 22, verified: true })
-  assert.deepEqual(f.saved(), Buffer.from('opaque synthetic bytes'))
+  assert.deepEqual(f.trace, ['prepare'])
+  assert.deepEqual(result, { ok: true, artifactId: id, ciphertextBytes: 3, verified: true })
 })
 
-test('3 injected failures: no success, repair, retry or extra store operation', async () => {
-  const orders = { seal: ['seal'], oversized: ['seal'], put: ['seal', 'put'],
-    get: ['seal', 'put', 'get'], compare: ['seal', 'put', 'get'],
-    open: ['seal', 'put', 'get', 'open'], plaintext: ['seal', 'put', 'get', 'open'] }
-  for (const [fault, expected] of Object.entries(orders)) {
+test('3 injected failures: terminal adapter failure exposes no success or retry', async () => {
+  for (const fault of ['throw', 'closed', 'malformed']) {
     const f = fixture(fault)
     assert.deepEqual(await f.prepare.prepare(f.event, { version: 1, text: 'synthetic' }),
-      { ok: false, code: 'PREPARATION_FAILED' })
-    assert.deepEqual(f.trace, expected)
-    if (expected.includes('put')) assert.ok(f.saved())
+      { ok: false, code: 'CLOSED' })
+    assert.deepEqual(await f.prepare.prepare(f.event, { version: 1, text: 'again' }),
+      { ok: false, code: 'CLOSED' })
+    assert.deepEqual(f.trace, ['prepare'])
+    assert.equal(f.closes(), 1)
   }
 })
 
@@ -112,11 +88,11 @@ test('4 contract: exact requests, Unicode, independent quotas and no queued over
   assert.equal((await p.prepare('x')).code, 'LIMIT')
   let release
   const busy = fixture()
-  busy.receiver.getPublicKey = () => ({ seal: () => new Promise(resolve => { release = resolve }) })
+  busy.adapter.prepare = () => new Promise(resolve => { release = resolve })
   const first = busy.prepare.prepare(busy.event, { version: 1, text: 'x' })
   assert.equal((await busy.prepare.prepare(busy.event, { version: 1, text: 'y' })).code, 'BUSY')
   busy.prepare.close()
-  release(Buffer.from('fixture'))
+  release({ ok: true, artifactId: id, ciphertextBytes: 3, verified: true })
   assert.equal((await first).code, 'CLOSED')
   assert.equal(busy.trace.length, 0)
   let finish, invocations = 0
@@ -184,7 +160,9 @@ test('7 contract only: bounded inspector/storage wiring; actual ACL/provider/fau
   const inspector = source('app/inspect-boundary.ps1')
   for (const refusal of ['RUN_ALREADY_EXISTS', 'FOREIGN_PATH_ACCESS', 'REPARSE_PATH_DENIED',
     'OUTBOUND_ALLOW_RULE_PRESENT', 'BOUNDARY_SCAN_LIMIT', 'NONEMPTY_NEW_RUN']) assert.ok(inspector.includes(refusal))
-  assert.match(source('app/main.js'), /createArtifactStore\(\{ root: artifacts/)
+  assert.match(source('app/main.js'), /senderRoot: senderArtifacts, recipientRoot: recipientArtifacts/)
+  assert.match(source('app/peer-bootstrap.js'), /createArtifactStore\(\{ root: senderRoot/)
+  assert.match(source('app/peer-bootstrap.js'), /createArtifactStore\(\{ root: recipientRoot/)
   assert.ok(source('app/main.js').indexOf("inspect(runId, 'after')") <
     source('app/main.js').indexOf('closeNativeRoutes(electron)'))
   assert.ok(source('app/main.js').indexOf('closeNativeRoutes(electron)') <

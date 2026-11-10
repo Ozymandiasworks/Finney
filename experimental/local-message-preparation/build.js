@@ -254,7 +254,7 @@ async function build() {
   }
   const store = path.join(root, 'experimental/message-artifacts/artifact-store.js')
   if (hash(fs.readFileSync(store)) !== 'e295c9c89cf04de6239cd20455a5cbf364ab953996b09815a94661aab625cd20') refuse()
-  for (const file of ['main.js', 'policy.js', 'preload.js', 'renderer.js', 'index.html', 'style.css', 'inspect-boundary.ps1']) {
+  for (const file of ['main.js', 'policy.js', 'peer-bootstrap.js', 'preload.js', 'renderer.js', 'index.html', 'style.css', 'inspect-boundary.ps1']) {
     copy(path.join(__dirname, 'app', file), path.join('experimental/local-message-preparation/app', file))
   }
   copy(path.join(__dirname, 'app/package.json'), 'package.json')
@@ -262,6 +262,22 @@ async function build() {
     copy(path.join(root, 'experimental/a1/app', file), path.join('experimental/a1/app', file))
   }
   copy(store, 'experimental/message-artifacts/artifact-store.js')
+  const peerSources = {
+    'experimental/two-client-session/client.js': '2f9f086d1ead79a6cf1b4b952ee5848128413924d304a15072d3af62cb7a9615',
+    'experimental/two-client-session/memory-state.js': 'c54f23996575ac99b7d743f40736f96e5fce1d339c2363ed394c03704a955009',
+    'experimental/two-client-session/text-payload.js': '44a78f22c27119d802718960b3a93bb80ebb5149953394bc1df2250388323e12',
+    'experimental/two-client-session/preparation-adapter.js': '6e7611bce27d8c21e1b1043e6fc9e5ddaf70cb41f4197231bc59bfa210edc97a',
+    'src-electron/signal-profile.js': '01d07e43270d7b54294c10de91d9ef1e5471f9b4540d4e2e0e7d187306e1b4dc',
+    'src-electron/signal-profile-bundle.js': '9cee6fbd64e985def5301b158071608710f6b5c32eb031c1d67acc27043f261d',
+    'src-electron/signal-store.js': '704c4fa169d868322b3566c6d7851de538d9009937f2c11ac24a54234771bbc5',
+    'src/cashweb/relay/relay_pb.js': 'c1a5d30cd8a760f03415f27f31336b09fa1faa1f5dbd3997fb2edde26b8ed800',
+  }
+  for (const [relative, expectedHash] of Object.entries(peerSources)) {
+    const source = path.join(root, relative)
+    inspect(source, false)
+    if (hash(fs.readFileSync(source)) !== expectedHash) refuse('PEER_SOURCE_PIN_MISMATCH')
+    copy(source, relative)
+  }
 
   const modules = path.join(root, 'node_modules')
   const signalRoot = installedPackage('@signalapp/libsignal-client', root)
@@ -274,6 +290,15 @@ async function build() {
     const target = path.join(signalRoot, file)
     inspect(target, false)
     if (hash(fs.readFileSync(target)) !== expectedHash) refuse()
+  }
+  const protobufRoot = installedPackage('google-protobuf', root)
+  for (const [file, expectedHash] of Object.entries({
+    'package.json': 'fd1817b0624ef2a24e7047ef52f80d2fff92e70ebec9c21b741f2db1427900ce',
+    'google-protobuf.js': '672a0347d37893167aacede618ebc1987908c010ce118fe8b9a0691129f2c009',
+  })) {
+    const target = path.join(protobufRoot, file)
+    inspect(target, false)
+    if (hash(fs.readFileSync(target)) !== expectedHash) refuse('PROTOBUF_PIN_MISMATCH')
   }
   const electronRoot = installedPackage('electron', root)
   if (JSON.parse(fs.readFileSync(path.join(electronRoot, 'package.json'))).version !== '44.3.0') refuse()
@@ -304,6 +329,7 @@ async function build() {
     }
   }
   includePackage(signalRoot, '@signalapp/libsignal-client', '0.102.1')
+  includePackage(protobufRoot, 'google-protobuf', '3.19.1')
   phase = 'LOAD_ARCHIVE_TOOLS'
   const tools = loadArchiveTools()
   let archiveVerification

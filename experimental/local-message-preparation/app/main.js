@@ -7,15 +7,22 @@ const { app, BrowserWindow, protocol, session, ipcMain, Menu } = electron
 const { closeNativeRoutes, guardContents, windowOptions } = require('../../a1/app/guards')
 const { validateLaunch, refuse } = require('../../a1/app/policy')
 const { createArtifactStore } = require('../../message-artifacts/artifact-store')
+const { createPeerPreparationAdapter } = require('../../two-client-session/preparation-adapter')
+const { createPeerBootstrap } = require('./peer-bootstrap')
 const { BASE, DOCUMENT_URL, CHANNEL, ASSETS, CSP, requestAllowed, createPreparation,
   captureConfiguredPreferences, createReadinessEvidence } = require('./policy')
 
-let window, preparation, receiver
+let window, preparation, bootstrap
 let closing = false
 
-function fail() {
+function closePreparation() {
+  closing = true
   if (preparation) preparation.close()
-  receiver = null
+  if (bootstrap) bootstrap.close()
+}
+
+function fail() {
+  closePreparation()
   process.stderr.write('LOCAL_PREPARATION_UNAVAILABLE\n')
   app.exit(1)
 }
@@ -91,6 +98,10 @@ try {
     if (directoryIdentity(target) !== before[index]) refuse('RUNTIME_PARENT_CHANGED')
   })
   if (directoryIdentity(runRoot) !== runIdentity) refuse('RUNTIME_ROOT_CHANGED')
+  const senderArtifacts = path.join(artifacts, 'client-a')
+  const recipientArtifacts = path.join(artifacts, 'client-b')
+  fs.mkdirSync(senderArtifacts)
+  fs.mkdirSync(recipientArtifacts)
   app.setPath('userData', chromium)
   app.setPath('sessionData', chromium)
   app.enableSandbox()
@@ -115,6 +126,7 @@ try {
   app.on('open-url', event => event.preventDefault())
   app.on('open-file', event => event.preventDefault())
   app.whenReady().then(async () => {
+    if (closing) return
     const localSession = session.fromPartition('finney-local-preparation-' + runId, { cache: false })
     if (localSession.isPersistent()) refuse('PERSISTENT_SESSION_DENIED')
     guardSession(session.defaultSession, false)
@@ -128,14 +140,19 @@ try {
         'Content-Type': asset.type, 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': CSP,
       } })
     })
-    if (JSON.parse(fs.readFileSync(path.join(app.getAppPath(), 'node_modules/@signalapp/libsignal-client/package.json'), 'utf8')).version !== '0.102.1') {
-      refuse('UNQUALIFIED_NATIVE_PACKAGE')
+    for (const [name, version] of [['@signalapp/libsignal-client', '0.102.1'], ['google-protobuf', '3.19.1']]) {
+      if (JSON.parse(fs.readFileSync(path.join(app.getAppPath(), 'node_modules', name, 'package.json'), 'utf8')).version !== version) {
+        refuse('UNQUALIFIED_NATIVE_PACKAGE')
+      }
     }
-    const { PrivateKey } = await import('@signalapp/libsignal-client')
+    const signal = await import('@signalapp/libsignal-client')
     if (closing) return
-    receiver = PrivateKey.generate()
-    const store = createArtifactStore({ root: artifacts, network: 'xec-regtest', profile: 'client-a' })
-    preparation = createPreparation({ getWindow: () => window, receiver, store })
+    const { createEphemeralClient } = require('../../two-client-session/client')
+    bootstrap = createPeerBootstrap({ signal, createEphemeralClient, createPeerPreparationAdapter,
+      createArtifactStore, senderRoot: senderArtifacts, recipientRoot: recipientArtifacts, runId })
+    const adapter = await bootstrap.start()
+    if (closing) { bootstrap.close(); return }
+    preparation = createPreparation({ getWindow: () => window, adapter })
     Menu.setApplicationMenu(null)
     const options = windowOptions(localSession)
     options.title = 'Offline local message preparation'
@@ -143,8 +160,8 @@ try {
     const configuredPreferences = captureConfiguredPreferences(options.webPreferences)
     window = new BrowserWindow(options)
     window.on('page-title-updated', event => event.preventDefault())
-    window.once('close', () => { closing = true; preparation.close(); receiver = null })
-    window.once('closed', () => { window = null; ipcMain.removeHandler(CHANNEL); app.quit() })
+    window.once('close', closePreparation)
+    window.once('closed', () => { closePreparation(); window = null; ipcMain.removeHandler(CHANNEL); app.quit() })
     window.webContents.on('render-process-gone', fail)
     ipcMain.handle(CHANNEL, (event, request) => preparation.prepare(event, request))
     window.once('ready-to-show', () => {
@@ -159,5 +176,5 @@ try {
   }).catch(fail)
 } catch { fail() }
 
-app.on('before-quit', () => { closing = true; if (preparation) preparation.close(); receiver = null })
+app.on('before-quit', closePreparation)
 app.on('window-all-closed', () => app.quit())

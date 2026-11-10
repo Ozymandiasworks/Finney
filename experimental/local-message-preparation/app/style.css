@@ -6,3 +6,6 @@ label, textarea, button { display: block; margin: 1rem 0; }
 textarea { box-sizing: border-box; width: 100%; background: #17241e; color: inherit; font: inherit; padding: .7rem; }
 button { padding: .7rem 1rem; font: inherit; }
 #status { overflow-wrap: anywhere; min-height: 3rem; }
+h2 { font-size: 1.1rem; color: #63dca6; }
+#history { max-height: 12rem; overflow-y: auto; padding-left: 1.5rem; }
+#history li { overflow-wrap: anywhere; padding: .5rem 0; }

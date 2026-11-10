@@ -13,6 +13,15 @@ libsignal receiver seals bytes under finney-local-message-preparation-v1. Main s
 exact bytes, reopens and compares them, opens the reopened bytes and compares the plaintext.
 Only artifact ID, ciphertext length and a local verification flag cross IPC. The input is cleared.
 
+Prepared in this window retains at most 20 successful artifact references in renderer memory/DOM.
+Each row shows its sequence, full artifact ID, ciphertext byte count and Verified locally at
+preparation. A later failure updates the latest-attempt status without removing earlier rows.
+The separate submission-attempt counter counts actual local bridge calls, not the main-process
+quota; LIMIT or CLOSED disables further submissions without inflating that counter to 20.
+No input text is retained in history. The list is temporary and disappears on close. Its verification
+label records the preparation-time comparison only, not current disk integrity, recovery, delivery,
+an authenticated session or a durable outbox. Nothing is sent; closing loses the receiver key.
+
 This is a local native API and storage experiment. There is no authenticated Signal session,
 send/delivery operation, stamp, wallet, transport, recovery protocol or spending authority.
 The key is never serialized. Closing loses it; retained artifacts are not recoverable in a new run.
@@ -151,8 +160,18 @@ mismatch/wrong-type/truncation. Run with an explicitly selected Node v24.19.0:
     node --test --test-reporter=tap experimental/local-message-preparation/test/readiness-evidence.test.js
 
 These three cases passed once on host Node v24.19.0 (3 tests, 0 suites, 3 passed, 0 failed,
-skipped, cancelled or todo). This is pure unit evidence only; the corrected telemetry has not
-yet been observed in a new packaged runtime. A later bounded build and optional metadata-only startup/normal close may
-collect the new record. Do not repeat the completed synthetic Prepare operation merely to inspect
-telemetry. Independent whole-runtime/OS isolation, unreported effective preferences and broader
+skipped, cancelled or todo). This is pure unit evidence only. A later metadata-only run of package
+7e4f8df2c4f1ca4823212b2795eb2610 recorded preferences version 2 and application/collector exit 0.
+Missing native preload, preloadURL and devTools fields remained not-reported/unknown. No text or
+Prepare operation was performed in that run. Independent whole-runtime/OS isolation, unreported effective preferences and broader
 path/provider/lifecycle obligations remain open. No gate or finding is closed by this experiment.
+
+## Focused renderer history regression
+
+    node --test --test-reporter=tap experimental/local-message-preparation/test/preparation-history.test.js
+
+Run with explicitly selected Node v24.19.0 only after authorization. This new test drives the actual
+renderer source with a small DOM/bridge double through success A, a fixed-code failure and success B.
+It checks retained ordered metadata, cleared inputs including markup-looking text, actual attempt
+counts, single-pending behavior and truthful early LIMIT/CLOSED exhaustion. This mock evidence does
+not establish native encryption, persistence, delivery, packaged behavior or effective isolation.

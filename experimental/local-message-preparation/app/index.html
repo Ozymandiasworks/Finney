@@ -15,6 +15,13 @@
 <textarea id="message" maxlength="1024" rows="5" autocomplete="off" spellcheck="false"></textarea>
 <button id="prepare" type="button">Prepare locally</button>
 <p id="status" role="status" aria-live="polite">Ready for a local check.</p>
+<p id="attempts">This window's submission attempts: 0/20.</p>
+<section aria-labelledby="history-title">
+<h2 id="history-title">Prepared in this window</h2>
+<p>Temporary history. Nothing is sent. Verification records the comparison at preparation,
+not current disk integrity, recovery or delivery. Closing loses the receiver key.</p>
+<ol id="history"></ol>
+</section>
 <p>Encrypted artifacts remain after closing. The temporary receiver key is lost on exit.
 Those artifacts cannot be recovered by a new run.</p>
 </main>

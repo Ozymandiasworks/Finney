@@ -4,13 +4,15 @@ const crypto = require('crypto')
 const { requireGuest } = require('./guest')
 const { validateConfig, parseRecord, refuse, NETWORKS } = require('./app/policy')
 const { restrictFuses, verifyFuses } = require('./fuses')
+const { resolveBuildTarget } = require('./build-target')
 
 async function build() {
   requireGuest('offline')
   if (process.version !== 'v24.19.0') refuse('UNQUALIFIED_BUILD_NODE')
-  const network = process.argv[2]
-  if (process.argv.length !== 3 || !NETWORKS.includes(network)) refuse('INVALID_BUILD_TARGET')
   const root = path.resolve(__dirname, '../..')
+  const target = resolveBuildTarget(process.argv.slice(2), root, NETWORKS)
+  if (!target) refuse('INVALID_BUILD_TARGET')
+  const { network, destination } = target
   const expected = { electron: '44.3.0', 'chronik-client': '4.3.0', level: '7.0.1', leveldown: '6.1.0' }
   for (const [name, version] of Object.entries(expected)) {
     if (require(path.join(root, 'node_modules', name, 'package.json')).version !== version) {
@@ -19,7 +21,6 @@ async function build() {
   }
   const policy = fs.readFileSync(path.join(__dirname, 'config', `${network}.json`), 'utf8')
   validateConfig(parseRecord(policy))
-  const destination = path.join(root, 'dist', 'a1', network)
   if (fs.existsSync(destination)) refuse('BUILD_OUTPUT_ALREADY_EXISTS')
   const application = path.join(destination, 'application')
   fs.mkdirSync(application, { recursive: true })

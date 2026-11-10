@@ -9,6 +9,130 @@ using Microsoft.Win32.SafeHandles;
 
 namespace FinneyA1Qualification
 {
+    internal interface IReadPipeWorker
+    {
+        void Start();
+        bool IsAlive { get; }
+    }
+
+    internal sealed class ReadPipeThread : IReadPipeWorker
+    {
+        readonly Thread thread;
+
+        internal ReadPipeThread(Action callback)
+        {
+            thread = new Thread(() => callback()) { IsBackground = true };
+        }
+
+        public void Start() { thread.Start(); }
+        public bool IsAlive { get { return thread.IsAlive; } }
+    }
+
+    internal sealed class ReadPipeOwnership : IDisposable
+    {
+        readonly Action<IntPtr, bool> drain;
+        readonly Action<IntPtr> close;
+        readonly Action error;
+        readonly Func<Action, IReadPipeWorker> factory;
+        IntPtr output, inputError;
+        IReadPipeWorker outputWorker, errorWorker;
+        bool adopted, started, disposed;
+        int outputStarted, errorStarted, outputFinished, errorFinished, failed;
+
+        internal ReadPipeOwnership(Action<IntPtr, bool> drain, Action<IntPtr> close,
+            Action error, Func<Action, IReadPipeWorker> factory)
+        {
+            if (drain == null || close == null || error == null || factory == null)
+                throw new ArgumentNullException("READ_PIPE_ACTION");
+            this.drain = drain;
+            this.close = close;
+            this.error = error;
+            this.factory = factory;
+        }
+
+        internal void Adopt(ref IntPtr outputRead, ref IntPtr errorRead)
+        {
+            if (adopted || started || disposed || output != IntPtr.Zero || inputError != IntPtr.Zero)
+                throw new InvalidOperationException("READ_PIPE_ADOPTION_STATE");
+            if (outputRead == IntPtr.Zero || errorRead == IntPtr.Zero ||
+                outputRead == new IntPtr(-1) || errorRead == new IntPtr(-1) || outputRead == errorRead)
+                throw new ArgumentException("READ_PIPE_HANDLES");
+            output = Interlocked.Exchange(ref outputRead, IntPtr.Zero);
+            inputError = Interlocked.Exchange(ref errorRead, IntPtr.Zero);
+            adopted = true;
+        }
+
+        internal bool Failed { get { return Volatile.Read(ref failed) != 0; } }
+        internal bool Complete
+        {
+            get
+            {
+                if (Failed || Volatile.Read(ref outputStarted) == 0 || Volatile.Read(ref errorStarted) == 0 ||
+                    Volatile.Read(ref outputFinished) == 0 || Volatile.Read(ref errorFinished) == 0)
+                    return false;
+                try { return !outputWorker.IsAlive && !errorWorker.IsAlive && !Failed; }
+                catch { MarkFailure(); return false; }
+            }
+        }
+
+        void MarkFailure()
+        {
+            Interlocked.Exchange(ref failed, 1);
+            try { error(); } catch { }
+        }
+
+        void CloseOwned(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return;
+            try { close(handle); } catch { MarkFailure(); }
+        }
+
+        void Run(bool standardOutput)
+        {
+            IntPtr handle = standardOutput ? Interlocked.Exchange(ref output, IntPtr.Zero) :
+                Interlocked.Exchange(ref inputError, IntPtr.Zero);
+            try
+            {
+                if (handle == IntPtr.Zero) { MarkFailure(); return; }
+                drain(handle, standardOutput);
+            }
+            catch { MarkFailure(); }
+            finally
+            {
+                CloseOwned(handle);
+                if (standardOutput) Volatile.Write(ref outputFinished, 1);
+                else Volatile.Write(ref errorFinished, 1);
+            }
+        }
+
+        internal void Start()
+        {
+            if (!adopted || started || disposed)
+                throw new InvalidOperationException("READ_PIPE_START_STATE");
+            started = true;
+            try
+            {
+                outputWorker = factory(() => Run(true));
+                if (outputWorker == null) throw new InvalidOperationException("READ_PIPE_WORKER");
+                errorWorker = factory(() => Run(false));
+                if (errorWorker == null) throw new InvalidOperationException("READ_PIPE_WORKER");
+                outputWorker.Start();
+                Volatile.Write(ref outputStarted, 1);
+                errorWorker.Start();
+                Volatile.Write(ref errorStarted, 1);
+            }
+            catch { MarkFailure(); throw; }
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            CloseOwned(Interlocked.Exchange(ref output, IntPtr.Zero));
+            CloseOwned(Interlocked.Exchange(ref inputError, IntPtr.Zero));
+        }
+    }
+
     public sealed class NativeLaunch : IDisposable
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -76,7 +200,7 @@ namespace FinneyA1Qualification
         readonly byte[] environment;
         readonly string outputPath, errorPath;
         IntPtr input, outputWrite, errorWrite, outputRead, errorRead, process;
-        Thread outputThread, errorThread;
+        ReadPipeOwnership readPipes;
         long outputBytes, errorBytes;
         volatile bool readFailed;
         volatile bool started;
@@ -92,11 +216,10 @@ namespace FinneyA1Qualification
         public uint Flags { get { return CreationFlags; } }
         public bool OutputOverflow { get { return Interlocked.Read(ref outputBytes) > MaximumOutput ||
             Interlocked.Read(ref errorBytes) > MaximumOutput; } }
-        public bool ReadFailed { get { return readFailed; } }
+        public bool ReadFailed { get { return readFailed || (readPipes != null && readPipes.Failed); } }
         public long OutputBytes { get { return Interlocked.Read(ref outputBytes); } }
         public long ErrorBytes { get { return Interlocked.Read(ref errorBytes); } }
-        public bool DrainComplete { get { return outputThread != null && errorThread != null &&
-            !outputThread.IsAlive && !errorThread.IsAlive && !readFailed; } }
+        public bool DrainComplete { get { return readPipes != null && readPipes.Complete && !ReadFailed; } }
         public string OutputText
         {
             get { lock (outputLock) return Encoding.UTF8.GetString(capturedOutput.ToArray()); }
@@ -147,6 +270,9 @@ namespace FinneyA1Qualification
                     throw new Win32Exception(Marshal.GetLastWin32Error());
                 input = CreateFileW("NUL", 0x80000000, 3, ref security, 3, 0, IntPtr.Zero);
                 if (input == new IntPtr(-1)) { input = IntPtr.Zero; throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                readPipes = new ReadPipeOwnership(Drain, handle => { CloseHandle(handle); },
+                    () => { readFailed = true; }, callback => new ReadPipeThread(callback));
+                readPipes.Adopt(ref outputRead, ref errorRead);
             }
             catch { Dispose(); throw; }
         }
@@ -156,12 +282,13 @@ namespace FinneyA1Qualification
             if (handle != IntPtr.Zero) { CloseHandle(handle); handle = IntPtr.Zero; }
         }
 
-        void Drain(IntPtr handle, string destination, bool standardOutput)
+        void Drain(IntPtr handle, bool standardOutput)
         {
             try
             {
-                using (var stream = new FileStream(new SafeFileHandle(handle, true), FileAccess.Read))
-                using (var file = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                using (var stream = new FileStream(new SafeFileHandle(handle, false), FileAccess.Read))
+                using (var file = new FileStream(standardOutput ? outputPath : errorPath,
+                    FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                 {
                     byte[] bytes = new byte[4096];
                     int count;
@@ -223,12 +350,7 @@ namespace FinneyA1Qualification
                 Release(ref input);
                 Release(ref outputWrite);
                 Release(ref errorWrite);
-                IntPtr outPipe = outputRead, errPipe = errorRead;
-                outputRead = errorRead = IntPtr.Zero;
-                outputThread = new Thread(() => Drain(outPipe, outputPath, true)) { IsBackground = true };
-                errorThread = new Thread(() => Drain(errPipe, errorPath, false)) { IsBackground = true };
-                outputThread.Start();
-                errorThread.Start();
+                readPipes.Start();
                 FileTime created, exited, kernel, user;
                 if (!GetProcessTimes(process, out created, out exited, out kernel, out user))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -260,6 +382,7 @@ namespace FinneyA1Qualification
         {
             if (disposed) return;
             disposed = true;
+            if (readPipes != null) readPipes.Dispose();
             Release(ref input); Release(ref outputWrite); Release(ref errorWrite);
             Release(ref outputRead); Release(ref errorRead); Release(ref process);
         }

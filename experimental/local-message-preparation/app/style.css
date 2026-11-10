@@ -1,0 +1,8 @@
+html { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101916; color: #d7efe3; }
+body { margin: 0; }
+main { max-width: 42rem; margin: 2rem auto; padding: 1rem; }
+h1 { font-size: 1.5rem; color: #63dca6; }
+label, textarea, button { display: block; margin: 1rem 0; }
+textarea { box-sizing: border-box; width: 100%; background: #17241e; color: inherit; font: inherit; padding: .7rem; }
+button { padding: .7rem 1rem; font: inherit; }
+#status { overflow-wrap: anywhere; min-height: 3rem; }

@@ -7,5 +7,5 @@ textarea { box-sizing: border-box; width: 100%; background: #17241e; color: inhe
 button { padding: .7rem 1rem; font: inherit; }
 #status { overflow-wrap: anywhere; min-height: 3rem; }
 h2 { font-size: 1.1rem; color: #63dca6; }
-#history { max-height: 12rem; overflow-y: auto; padding-left: 1.5rem; }
+#history { max-height: 12rem; overflow-y: auto; list-style: none; padding-left: 0; }
 #history li { overflow-wrap: anywhere; padding: .5rem 0; }

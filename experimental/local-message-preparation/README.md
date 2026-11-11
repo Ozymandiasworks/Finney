@@ -4,7 +4,8 @@ Separate Windows x64 lab prototype under experimental only. It is not activated 
 Production Gate 1 remains blocked. Execution requires a bounded authorization and the admitted
 offline lab. No real identities, funds, wallet data or secrets belong here.
 
-The peer-backed window integration is source-only and pending boundary review. Its
+The Task2 two-process window integration is a source proposal pending Work's targeted
+boundary review. OM accepted Task1 only as input for drafting this proposal. Its
 new build and packaged runtime have not been executed. Earlier same-key window,
 native-core and pure-adapter results below have separate scopes and do not qualify
 this integration. A future package requires a fresh build ID and exact manifest.
@@ -13,13 +14,13 @@ this integration. A future package requires a fresh build ID and exact manifest.
 
 Launch the packaged FinneyLocalPreparation.exe with **no application arguments** in the
 existing admitted standard-account offline lab. No configurable network/profile/recipient exists.
-The window accepts short synthetic text and offers Prepare locally. Main now bootstraps two
-independent volatile Signal clients with distinct synthetic device-1 addresses and artifact
-stores. It captures each generated public identity pin independently before exchanging either
-bundle, then binds both clients. The unchanged peer preparation adapter prepares at the sender,
-reopens its committed exact ciphertext and passes a copy to the recipient. Only an exact match
-between recipient plaintext and input releases artifact ID, ciphertext length and a local
-verification flag across IPC. The existing preload, renderer, input clearing and history stay unchanged.
+The window accepts short synthetic text and offers Prepare locally. Trusted main uses the
+unchanged Task1 coordinator to own exactly two directly launched Node client processes. Each
+child provisions one independent volatile Signal endpoint and artifact store. The coordinator
+captures each public fixture identity pin, exchanges public bundles, forwards exact committed
+ciphertext, and checks recipient plaintext equality before returning verified metadata. The
+app bridge fixes the sender to client-a and returns only artifact ID, ciphertext length and a
+local verification flag. The existing preload, renderer, input clearing and history stay unchanged.
 
 Prepared in this window retains at most 20 successful artifact references in renderer memory/DOM.
 Each row shows its sequence, full artifact ID, ciphertext byte count and Verified locally at
@@ -28,21 +29,29 @@ The separate submission-attempt counter counts actual local bridge calls, not th
 quota; LIMIT or CLOSED disables further submissions without inflating that counter to 20.
 No input text is retained in history. The list is temporary and disappears on close. Its verification
 label records the preparation-time comparison only, not current disk integrity, recovery, delivery,
-authentication of a person or a durable outbox. Nothing leaves the process; closing loses both
-clients' private session state.
+authentication of a person or a durable outbox. Only bounded public fixture data, plaintext and
+ciphertext cross the inherited parent/child IPC channels. Closing loses the clients' volatile state.
 
-This is a local native API and storage experiment with two synthetic clients in one main process.
+This is a local native API and storage experiment with two synthetic client processes.
 Fixture pins bind generated keys, not actual people, contacts or wallet addresses. There is no
 external send/delivery operation, stamp, wallet, transport, recovery protocol or spending authority.
-Private keys and session records remain in main-owned volatile state; no private-state export or
+Private keys, private prekeys and session records stay inside their owning child; no private-state export or
 disk persistence is added. Retained ciphertext is not recoverable by a fresh run. Failures preserve
 partial ciphertext and produce fixed codes only. There is no automatic retry, rollback or deletion.
 
-The trusted bootstrap owns endpoint cleanup until both creations and bindings finish. Closing
-admission during any awaited bootstrap step waits for that step to settle before closing either
-endpoint, because core close refuses pending work. Both closes are attempted even if one throws.
-After ownership transfers, the unchanged adapter handles deferred cleanup during preparation.
-Shutdown or a terminal pipeline fault releases no late success and never reopens the pair.
+The bootstrap bridges prepare(text) to coordinator.exchange('client-a', text), and forwards the
+coordinator's idempotent asynchronous close result. Window close and before-quit seal admission
+synchronously and wait for that result. Normal completion requires acknowledged shutdown and
+observed code-zero exit for both directly owned clients. Fault cleanup retains distinct forced
+termination and unobserved-exit fields. A bounded metadata report is flushed before app exit;
+its app-only 10-second reporting cap changes none of Task1's limits. The record does not prove
+later Electron termination or descendant containment. Startup cancellation, child/IPC failure,
+idle/lifetime expiry and ambiguous delivery release no late success and never reopen the pair.
+
+Task1 remains unchanged: 20 attempts, one exchange in flight, 23 requests per child, 10-second
+request/operation/send deadlines, 30-second child idle, 120-second lifetime and 3-second exit
+observation phases. Empty input is refused before preparation; it still consumes the existing
+preload/UI attempt budget. Waits beyond the child idle window can end this short-lived experiment.
 
 Main and sandbox preload independently enforce 20 calls (including invalid admitted calls),
 one in flight without a queue, well-formed Unicode and both 1,024-code-unit and 1,024-byte limits.
@@ -73,7 +82,8 @@ then the exact empty new tree before native loading. Only after that unchanged i
 main create distinct artifacts\client-a and artifacts\client-b subroots for the pair. Both use
 xec-regtest context and their corresponding fixed client-a/client-b artifact profile.
 Missing base/parents, denied reads or provider
-errors refuse startup. The retained phase is for later bounded evidence collection only.
+errors refuse startup. The unchanged retained phase is additionally used immediately before
+each worker fork and during each worker's admission, as specified in TASK2_PACKAGING.md.
 Its inherited Chromium network-service exception is limited to actual Cache, Network and
 Shared Dictionary subtrees; the artifact tree and its granting ancestors receive no exception.
 
@@ -81,8 +91,9 @@ The unchanged native-route/window guards are reused. The locally adapted session
 only the exact GET document/script/stylesheet tuples; default session requests are all denied.
 Assets are bundled in memory, CSP denies other sources, and the fixed sandbox preload exposes
 no raw IPC, paths, ciphertext or keys. There is one nonpersistent renderer partition.
-The native/process routes close after fixed PowerShell boundary inspection and before libsignal
-loading or window activity. No diagnostics/private-state module is imported.
+The general native/process routes close after fixed PowerShell boundary inspection and before
+client loading or window activity. Trusted main retains only the fixed inspector and the sealed
+two-launch worker factory captured before that closure. No renderer capability is added.
 
 These application checks do not prove absence of native pre-main effects or hostile same-account
 races. The approved stock-launch exclusions remain exclusions. Later qualification must observe
@@ -121,6 +132,20 @@ Pins require those reviewed bytes, including line endings; an old guest CRLF cop
 for the pinned host relay source. The explicit AsarPackager route still compiles every staged file
 without pruning; source/archive/unpacked comparisons and the existing runtime/fuse guards remain.
 No dependency manifest or lockfile changes are made.
+
+Task2 additionally pins the unchanged coordinator/protocol/worker, retains Task1's Node path,
+version and executable hash, and stages an exact physical resources/finney-worker closure for
+plain Node. Its manifest is anchored inside app.asar and checked before each fork and in each
+child; synchronous module hooks refuse out-of-manifest code loading. A generated worker-only
+package.json fixes CommonJS package scope without changing the repository's dependencies.
+Main and launcher inputs still reject all forbidden environment overrides. The fixed
+plain-Node worker alone recognizes the exact `ELECTRON_RUN_AS_NODE='1'` artifact
+added by Electron 44.3.0's fork wrapper; wrong values, case variants and other
+forbidden names remain refused. Runtime, executable hash, package, argv and channel
+checks are retained. The focused nonnative regression does not prove actual
+Electron/worker startup. The worker layout, separate admission contract and review
+obligations are in TASK2_PACKAGING.md.
+Historical packages, manifests, shortcuts and the earlier pending VM milestone remain unchanged.
 
 Build refuses if the unpacked closure differs. The new peer-backed build is unexecuted and must
 produce a fresh package-hashes.json covering its actual source and runtime closure. The old V4
@@ -208,11 +233,18 @@ path/provider/lifecycle obligations remain open. No gate or finding is closed by
 
     node --test --test-reporter=tap experimental/local-message-preparation/test/preparation-history.test.js
 
-Run with explicitly selected Node v24.19.0 only after authorization. This new test drives the actual
+Run with explicitly selected Node v24.19.0 only after authorization. The original case drives the actual
 renderer source with a small DOM/bridge double through success A, a fixed-code failure and success B.
 It checks retained ordered metadata, cleared inputs including markup-looking text, actual attempt
 counts, single-pending behavior and truthful early LIMIT/CLOSED exhaustion. This mock evidence does
 not establish native encryption, persistence, delivery, packaged behavior or effective isolation.
+
+Task2 adds a composed renderer/preload/policy/bootstrap/coordinator case for `h`, empty, `i`,
+using process doubles. It checks exactly two preparations, two ordered metadata records, three
+UI attempts and cleared submitted input. The explicit pure-only runner also covers shutdown and
+worker admission without importing the guest-gated contract or packaged collector:
+
+    node --test-reporter=tap experimental/local-message-preparation/test/pure.cjs
 
 ## Peer integration evidence boundaries
 
@@ -224,16 +256,20 @@ The unchanged pure preparation-adapter test passed once at 18:39Z on the same da
 Node v24.19.0 (1 test, 1 pass, 0 fail, skip or cancel). That test uses endpoint doubles and
 does not provide native cryptography evidence. Neither result exercised this window integration.
 
-The new focused pure integration test passed once on 2026-11-10 at 19:16Z under
+The earlier in-process window's focused pure integration test passed once on 2026-11-10 at 19:16Z under
 Node v24.19.0: 1 test, 1 pass, 0 failures, skips or cancellations. All six changed
 JavaScript files passed one syntax check each. No repair or test rerun was needed.
 This is host mock evidence only; the adapted historical contract suite remains unexecuted.
 
     node --test --test-reporter=tap experimental/local-message-preparation/test/peer-window.test.js
 
-This single case imports only the pure bootstrap, policy and adapter plus Node test utilities.
-Endpoint doubles cover independent addresses/stores and copied pins before binding, authorized
+That historical single case imported only the pure bootstrap, policy and adapter plus Node test utilities.
+Endpoint doubles covered independent addresses/stores and copied pins before binding, authorized
 main-frame/request admission, metadata-only success, limits, terminal failure, and shutdown during
-each awaited creation, binding and preparation stage. It imports no client, native package,
+each awaited creation, binding and preparation stage. It imported no client, native package,
 profile, filesystem store or Electron application. Packaged/UI/native execution, actual recovery,
 effective isolation and independent boundary review remain separate and pending.
+
+Task2 replaces that bootstrap-specific test with coordinator/process-double cases. The historical
+counts above are preserved evidence for the older code; current results are in this proposal's
+HANDOFF.md and TEST_RESULTS.txt and do not qualify the unexecuted Windows package.

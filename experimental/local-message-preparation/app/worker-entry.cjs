@@ -1,0 +1,50 @@
+'use strict'
+
+// SOURCE PROPOSAL ONLY. Plain pinned Node entry; never Electron run-as-node.
+const { spawnSync } = require('node:child_process')
+const { pathToFileURL } = require('node:url')
+const { admitWorker } = require('./worker-package')
+
+function stop({ normal }) {
+  process.exitCode = normal ? 0 : 1
+  try { if (process.connected) process.disconnect() } catch (_) { process.exitCode = 1 }
+  if (!normal) process.exit(1)
+  // A successful shutdown response is not OS exit evidence. Normal exit is
+  // natural; the coordinator must independently observe this child's exit.
+}
+
+function main() {
+  const admission = admitWorker(spawnSync)
+  const { createWorker } = require('../../two-process-session/worker')
+  let created = false
+  createWorker({ channel: process, pid: process.pid, onStop: stop,
+    async createEndpoint({ endpoint, run, address }) {
+      if (created || endpoint !== admission.endpoint || run !== admission.runId ||
+          address !== `two-process-${run}-${endpoint}`) throw new Error('ENDPOINT_FAILED')
+      created = true
+      // The unchanged worker installs its listener before this asynchronous
+      // import. Exactly one endpoint and its private state belong to this child.
+      const signal = await import(pathToFileURL(admission.signalEntry).href)
+      const { createEphemeralClient } = require('../../two-client-session/client')
+      const { createArtifactStore } = require('../../message-artifacts/artifact-store')
+      const artifactStore = createArtifactStore({ root: admission.artifactRoot,
+        network: 'xec-regtest', profile: endpoint })
+      const client = await createEphemeralClient({ signal,
+        address: signal.ProtocolAddress.new(address, 1), artifactStore })
+      return Object.freeze({
+        get publicBundle() { return client.publicBundle },
+        bindPeer({ address: peer, bundle, expectedIdentityKey }) {
+          return client.bindPeer({ address: signal.ProtocolAddress.new(peer, 1), bundle, expectedIdentityKey })
+        },
+        prepareText(text) { return client.prepareText(text) },
+        readPrepared(id) { return client.readPrepared(id) },
+        receive(packet) { return client.receive(packet) },
+        close() { return client.close() },
+      })
+    },
+  })
+}
+
+if (require.main === module) {
+  try { main() } catch (_) { stop({ normal: false }) }
+}

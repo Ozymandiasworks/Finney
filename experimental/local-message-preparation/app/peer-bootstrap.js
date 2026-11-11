@@ -1,4 +1,4 @@
-const { Buffer } = require('node:buffer')
+'use strict'
 
 function unavailable() {
   const error = new Error('PEER_PREPARATION_UNAVAILABLE')
@@ -6,86 +6,97 @@ function unavailable() {
   throw error
 }
 
-function createPeerBootstrap({ signal, createEphemeralClient, createPeerPreparationAdapter,
-  createArtifactStore, senderRoot, recipientRoot, runId }) {
+// Trusted-main bridge only. The supplied Task1 coordinator owns the two direct
+// child handles and its unchanged exchange/lifecycle protocol. No endpoint or
+// private session state is constructed in Electron.
+function createPeerBootstrap({ createCoordinator, spawnChild, runId, onUnavailable = () => {} }) {
   if ((typeof process.type !== 'undefined' && process.type !== 'browser') ||
-      typeof signal?.ProtocolAddress?.new !== 'function' ||
-      typeof createEphemeralClient !== 'function' || typeof createPeerPreparationAdapter !== 'function' ||
-      typeof createArtifactStore !== 'function' || typeof senderRoot !== 'string' ||
-      typeof recipientRoot !== 'string' || senderRoot.toLowerCase() === recipientRoot.toLowerCase() ||
-      typeof runId !== 'string' || !/^[0-9a-f]{32}$/.test(runId)) unavailable()
+      typeof createCoordinator !== 'function' || typeof spawnChild !== 'function' ||
+      typeof onUnavailable !== 'function' || typeof runId !== 'string' ||
+      !/^[0-9a-f]{32}$/.test(runId)) unavailable()
 
-  let sender = null
-  let recipient = null
-  let adapter = null
   let started = false
-  let pending = false
   let closed = false
-
-  function cleanup() {
-    if (pending) return
-    const ownedAdapter = adapter
-    const ownedSender = sender
-    const ownedRecipient = recipient
-    adapter = null
-    sender = null
-    recipient = null
-    if (ownedAdapter) {
-      try { ownedAdapter.close() } catch (_) {}
-      return
-    }
-    try { if (ownedSender) ownedSender.close() } catch (_) {}
-    try { if (ownedRecipient && ownedRecipient !== ownedSender) ownedRecipient.close() } catch (_) {}
-  }
+  let notified = false
+  let closePromise
+  let coordinator
 
   function close() {
-    closed = true
-    cleanup()
+    closed = true // Admission closes before the asynchronous lifecycle begins.
+    if (!closePromise) {
+      try { closePromise = Promise.resolve(coordinator.close()) }
+      catch (error) { closePromise = Promise.reject(error) }
+      // Internal fault paths initiate closure too; trusted main still receives
+      // the original result/rejection when it awaits this same promise.
+      closePromise.catch(() => {})
+    }
+    return closePromise
   }
 
-  function active() { if (closed) unavailable() }
+  function fault() {
+    close()
+    if (notified) return
+    notified = true
+    queueMicrotask(() => { try { onUnavailable() } catch (_) {} })
+  }
+
+  coordinator = createCoordinator({ run: runId,
+    spawnChild(endpoint) {
+      if (closed) unavailable()
+      const child = spawnChild(endpoint)
+      // These listeners only seal the GUI bridge. Task1 alone owns response
+      // validation, deadlines, shutdown requests, termination and exit evidence.
+      if (child && typeof child.on === 'function') {
+        for (const event of ['error', 'disconnect', 'exit']) {
+          child.on(event, () => { if (!closed) fault() })
+        }
+      }
+      return child
+    },
+  })
+  if (!coordinator || ['start', 'exchange', 'close']
+    .some(name => typeof coordinator[name] !== 'function')) unavailable()
+
+  const adapter = Object.freeze({
+    close,
+    async prepare(text) {
+      if (closed || !started) return { ok: false, code: 'CLOSED' }
+      try {
+        // The renderer cannot select an endpoint, peer, path or launcher.
+        const result = await coordinator.exchange('client-a', text)
+        if (closed) return { ok: false, code: 'CLOSED' }
+        if (result?.ok === false && ['BUSY', 'LIMIT', 'INVALID_REQUEST'].includes(result.code)) {
+          return { ok: false, code: result.code }
+        }
+        if (result?.ok !== true || result.verified !== true ||
+            result.from !== 'client-a' || result.to !== 'client-b' ||
+            ![2, 3].includes(result.nativeType) ||
+            typeof result.artifactId !== 'string' || !/^[0-9a-f]{64}$/.test(result.artifactId) ||
+            !Number.isInteger(result.ciphertextBytes) || result.ciphertextBytes < 1 ||
+            result.ciphertextBytes > 1048576) {
+          fault()
+          return { ok: false, code: 'CLOSED' }
+        }
+        // Task1 checks exact recipient text before returning verified success.
+        return { ok: true, artifactId: result.artifactId,
+          ciphertextBytes: result.ciphertextBytes, verified: true }
+      } catch (_) {
+        fault()
+        return { ok: false, code: 'CLOSED' }
+      }
+    },
+  })
 
   async function start() {
     if (closed || started) unavailable()
     started = true
-    pending = true
     try {
-      const senderAddress = signal.ProtocolAddress.new('fixture-a-' + runId, 1)
-      const recipientAddress = signal.ProtocolAddress.new('fixture-b-' + runId, 1)
-      const senderStore = createArtifactStore({ root: senderRoot, network: 'xec-regtest', profile: 'client-a' })
-      const recipientStore = createArtifactStore({ root: recipientRoot, network: 'xec-regtest', profile: 'client-b' })
-      if (senderStore === recipientStore || senderAddress === recipientAddress) unavailable()
-      active()
-      sender = await createEphemeralClient({ signal, address: senderAddress, artifactStore: senderStore })
-      active()
-      if (!sender) unavailable()
-      recipient = await createEphemeralClient({ signal, address: recipientAddress, artifactStore: recipientStore })
-      active()
-      if (!sender || !recipient || sender === recipient) unavailable()
-
-      const senderBundle = sender.publicBundle
-      const senderPin = Buffer.from(senderBundle.identityKey)
-      const recipientBundle = recipient.publicBundle
-      const recipientPin = Buffer.from(recipientBundle.identityKey)
-      if (senderPin.length !== 33 || recipientPin.length !== 33 || senderPin.equals(recipientPin)) unavailable()
-      await sender.bindPeer({ address: recipientAddress, bundle: recipientBundle, expectedIdentityKey: recipientPin })
-      active()
-      await recipient.bindPeer({ address: senderAddress, bundle: senderBundle, expectedIdentityKey: senderPin })
-      active()
-      const preparedAdapter = createPeerPreparationAdapter({ sender, recipient })
-      if (!preparedAdapter || typeof preparedAdapter.prepare !== 'function' ||
-          typeof preparedAdapter.close !== 'function') unavailable()
-      adapter = preparedAdapter
-      sender = null
-      recipient = null
-      active()
+      const result = await coordinator.start()
+      if (closed || result?.ok !== true) unavailable()
       return adapter
     } catch (_) {
-      closed = true
+      fault()
       unavailable()
-    } finally {
-      pending = false
-      if (closed) cleanup()
     }
   }
 

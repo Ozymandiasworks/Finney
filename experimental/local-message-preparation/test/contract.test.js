@@ -44,11 +44,12 @@ function preload(invoke) {
   return exposed
 }
 
-test('1 contract only: fixed peer wiring and package declaration; actual native/ABI evidence separate', () => {
+test('1 contract only: fixed two-process wiring and package declaration; actual native/ABI evidence separate', () => {
   assert.equal(JSON.parse(source('app/package.json')).dependencies['@signalapp/libsignal-client'], '0.102.1')
-  assert.match(source('app/main.js'), /require\('\.\.\/\.\.\/two-client-session\/client'\)/)
+  assert.match(source('app/main.js'), /require\('\.\.\/\.\.\/two-process-session\/coordinator'\)/)
   assert.match(source('app/main.js'), /createPeerBootstrap/)
-  assert.doesNotMatch(source('app/main.js'), /PrivateKey\.generate\(\)/)
+  assert.match(source('app/peer-bootstrap.js'), /\.exchange\('client-a', text\)/)
+  assert.doesNotMatch(source('app/main.js'), /PrivateKey\.generate\(|createEphemeralClient|createPeerPreparationAdapter|import\('@signalapp\/libsignal-client'\)/)
 })
 
 test('2 injected contract: trusted adapter returns metadata only', async () => {
@@ -160,13 +161,14 @@ test('7 contract only: bounded inspector/storage wiring; actual ACL/provider/fau
   const inspector = source('app/inspect-boundary.ps1')
   for (const refusal of ['RUN_ALREADY_EXISTS', 'FOREIGN_PATH_ACCESS', 'REPARSE_PATH_DENIED',
     'OUTBOUND_ALLOW_RULE_PRESENT', 'BOUNDARY_SCAN_LIMIT', 'NONEMPTY_NEW_RUN']) assert.ok(inspector.includes(refusal))
-  assert.match(source('app/main.js'), /senderRoot: senderArtifacts, recipientRoot: recipientArtifacts/)
-  assert.match(source('app/peer-bootstrap.js'), /createArtifactStore\(\{ root: senderRoot/)
-  assert.match(source('app/peer-bootstrap.js'), /createArtifactStore\(\{ root: recipientRoot/)
+  assert.match(source('app/main.js'), /senderArtifacts/)
+  assert.match(source('app/main.js'), /recipientArtifacts/)
+  assert.match(source('app/peer-bootstrap.js'), /spawnChild/)
+  assert.doesNotMatch(source('app/peer-bootstrap.js'), /createArtifactStore|createEphemeralClient|createPeerPreparationAdapter/)
   assert.ok(source('app/main.js').indexOf("inspect(runId, 'after')") <
     source('app/main.js').indexOf('closeNativeRoutes(electron)'))
   assert.ok(source('app/main.js').indexOf('closeNativeRoutes(electron)') <
-    source('app/main.js').indexOf("await import('@signalapp/libsignal-client')"))
+    source('app/main.js').indexOf('await bootstrap.start()'))
 })
 
 test('8 contract only: close rejects further work and UI clears input; real lifecycle/preservation unexecuted', async () => {

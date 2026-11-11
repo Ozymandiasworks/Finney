@@ -1,30 +1,67 @@
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
-const { spawnSync } = require('child_process')
+// Capture only the fixed inspector and packaged-worker launch capabilities before
+// closeNativeRoutes seals the general child_process surface.
+const { spawnSync, fork } = require('child_process')
 const electron = require('electron')
 const { app, BrowserWindow, protocol, session, ipcMain, Menu } = electron
 const { closeNativeRoutes, guardContents, windowOptions } = require('../../a1/app/guards')
 const { validateLaunch, refuse } = require('../../a1/app/policy')
-const { createArtifactStore } = require('../../message-artifacts/artifact-store')
-const { createPeerPreparationAdapter } = require('../../two-client-session/preparation-adapter')
+const { createCoordinator } = require('../../two-process-session/coordinator')
 const { createPeerBootstrap } = require('./peer-bootstrap')
+const { createWorkerLauncher } = require('./worker-package')
+const { createShutdown } = require('./shutdown')
 const { BASE, DOCUMENT_URL, CHANNEL, ASSETS, CSP, requestAllowed, createPreparation,
   captureConfiguredPreferences, createReadinessEvidence } = require('./policy')
 
 let window, preparation, bootstrap
 let closing = false
 
-function closePreparation() {
-  closing = true
-  if (preparation) preparation.close()
-  if (bootstrap) bootstrap.close()
+const shutdown = createShutdown({
+  closeAdmission() {
+    closing = true
+    ipcMain.removeHandler(CHANNEL)
+    if (preparation) return preparation.close()
+    if (bootstrap) return bootstrap.close()
+    // No coordinator/children have been acquired at this startup point.
+    return { ok: true, failure: null, children: [], unobservedDirectChildren: 0,
+      descendantControl: 'not-established' }
+  },
+  report(record) {
+    // Flush the bounded lifecycle record before exiting. This app-only reporting
+    // deadline begins after Task1 cleanup and changes none of its time limits.
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => done(new Error('LIFECYCLE_REPORT_UNAVAILABLE')), 10000)
+      function done(error) {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (error) reject(new Error('LIFECYCLE_REPORT_UNAVAILABLE'))
+        else resolve()
+      }
+      try { process.stdout.write(JSON.stringify(record) + '\n', done) }
+      catch (_) { done(new Error('LIFECYCLE_REPORT_UNAVAILABLE')) }
+    })
+  },
+  finish({ ok }) { if (ok) app.quit(); else app.exit(1) },
+})
+
+// A failed diagnostic stream must not bypass child cleanup or recursively log.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', () => { void shutdown.begin(true) })
+}
+
+function closePreparation(event) {
+  if (shutdown.mayExit()) return
+  if (event && typeof event.preventDefault === 'function') event.preventDefault()
+  void shutdown.begin()
 }
 
 function fail() {
-  closePreparation()
-  process.stderr.write('LOCAL_PREPARATION_UNAVAILABLE\n')
-  app.exit(1)
+  void shutdown.begin(true)
+  try { process.stderr.write('LOCAL_PREPARATION_UNAVAILABLE\n') } catch (_) {}
 }
 
 function inspect(runId, phase) {
@@ -145,13 +182,12 @@ try {
         refuse('UNQUALIFIED_NATIVE_PACKAGE')
       }
     }
-    const signal = await import('@signalapp/libsignal-client')
-    if (closing) return
-    const { createEphemeralClient } = require('../../two-client-session/client')
-    bootstrap = createPeerBootstrap({ signal, createEphemeralClient, createPeerPreparationAdapter,
-      createArtifactStore, senderRoot: senderArtifacts, recipientRoot: recipientArtifacts, runId })
+    const spawnChild = createWorkerLauncher({ appPath: app.getAppPath(),
+      resourcesPath: process.resourcesPath, runId, fork,
+      inspectRun: () => inspect(runId, 'retained') })
+    bootstrap = createPeerBootstrap({ createCoordinator, spawnChild, runId, onUnavailable: fail })
     const adapter = await bootstrap.start()
-    if (closing) { bootstrap.close(); return }
+    if (closing) { await bootstrap.close(); return }
     preparation = createPreparation({ getWindow: () => window, adapter })
     Menu.setApplicationMenu(null)
     const options = windowOptions(localSession)
@@ -160,8 +196,8 @@ try {
     const configuredPreferences = captureConfiguredPreferences(options.webPreferences)
     window = new BrowserWindow(options)
     window.on('page-title-updated', event => event.preventDefault())
-    window.once('close', closePreparation)
-    window.once('closed', () => { closePreparation(); window = null; ipcMain.removeHandler(CHANNEL); app.quit() })
+    window.on('close', closePreparation)
+    window.once('closed', () => { window = null; closePreparation() })
     window.webContents.on('render-process-gone', fail)
     ipcMain.handle(CHANNEL, (event, request) => preparation.prepare(event, request))
     window.once('ready-to-show', () => {
@@ -177,4 +213,4 @@ try {
 } catch { fail() }
 
 app.on('before-quit', closePreparation)
-app.on('window-all-closed', () => app.quit())
+app.on('window-all-closed', closePreparation)

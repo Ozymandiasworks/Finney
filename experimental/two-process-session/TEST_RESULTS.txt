@@ -1,0 +1,56 @@
+Actual preparation test result; no native or OS endpoint-child execution.
+Environment: Linux x86_64 (kernel 6.18.57, glibc 2.41), Node v24.22.1.
+Working directory: supplied source root.
+Command: node experimental/two-process-session/test/pure.cjs
+Exit code: 0
+Tests use endpoint/process/channel doubles and simulated clocks.
+They do not import libsignal, fork clients, or invoke native guest admission.
+
+✔ wire schemas expose only bounded public bundles, ciphertext, fixture text and metadata (8.266587ms)
+✔ malformed, duplicate-key, extra-field, wrong-shape and noncanonical messages are refused (1.196242ms)
+✔ text, public pins and base64 have exact bounds and canonical representations (2.024032ms)
+✔ maximum ciphertext roundtrips exactly and oversize or inconsistent records are refused (80.403872ms)
+✔ one endpoint is provisioned, public fixture pin is bound, committed bytes are reopened, shutdown stops once (10.584551ms)
+✔ malformed, duplicated, out-of-order, wrong-run/endpoint and unexpected-handle requests seal admission (20.723624ms)
+✔ overlap aborts the pending command, invokes no second encryption and closes only after settlement (1.102854ms)
+✔ timeout or explicit close during each pending endpoint stage suppresses subsequent IPC and defers close (8.01244ms)
+✔ prepare/reopen/receive failures and invalid endpoint results are terminal, fixed errors reveal no private detail (7.152997ms)
+✔ IPC false/throw/error/missing/double callbacks close without retries; shutdown stop waits for its send callback (3.697987ms)
+✔ twenty combined operations permit only shutdown; idle and lifespan watchdogs remain bounded (7.123555ms)
+✔ pure invocation snapshots admit only their intended IPC role (0.7009ms)
+✔ both roles retain the exact pinned runtime and executable constraint (0.359264ms)
+✔ both roles retain exactly two argv entries and no execArgv (0.338174ms)
+✔ all forbidden environment prefixes remain forbidden including IPC bootstrap names (1.084905ms)
+✔ coordinator rejects each defined inherited IPC property independently (0.254679ms)
+✔ child requires a connected channel and both IPC functions (0.252142ms)
+✔ coordinator owns two distinct process doubles, pins their public bundles and forwards exact bytes (3.376818ms)
+✔ malformed, duplicate, wrong-channel, wrong-run and out-of-order responses fail the pair (12.211282ms)
+✔ open verifies the PID on its owned channel and rejects identical fixture identities (1.03562ms)
+✔ unsolicited responses and unexpected child exit, IPC error or disconnect close admission (3.514373ms)
+✔ endpoint failure and recipient text mismatch never return success or retry encryption (1.530991ms)
+✔ a response cannot finish a request until the send callback succeeds (3.227555ms)
+✔ false send return, throwing send, and timeout are terminal without automatic retry (2.655012ms)
+✔ twenty attempt budget includes invalid input and busy refusals without queuing (1.673925ms)
+✔ twenty directional deliveries consume at most twenty endpoint operations each (2.671727ms)
+✔ close during prepare or receive drains only that request and suppresses every later success (1.773943ms)
+✔ startup cancellation terminates owned children without opening or shutting down an unassigned peer (0.579744ms)
+✔ partial launch and duplicate-handle failures retain only known direct ownership (0.530732ms)
+✔ shutdown acknowledgement and kill acceptance never substitute for observed exit (2.320424ms)
+✔ nonzero shutdown exits and lifetime expiry cannot yield clean ownership reports (2.502097ms)
+✔ close before start creates no children and renderer construction is refused (0.526599ms)
+✔ real coordinator and two real workers compose through in-memory channels without extra wire fields (2.534624ms)
+ℹ tests 33
+ℹ suites 0
+ℹ pass 33
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 210.817296
+
+Additional preparation verification:
+- Child entry and Windows fixture parsed with node --check only (not executed).
+- All 17 original ZIP entries compare byte-for-byte unchanged.
+- All 15 SOURCE_MANIFEST.json SHA-256 entries match supplied file bytes.
+- Existing test suites, Windows, native crypto and VM execution: NOT RUN.
+

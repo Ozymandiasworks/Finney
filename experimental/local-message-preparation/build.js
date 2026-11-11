@@ -3,6 +3,8 @@ const path = require('path')
 const crypto = require('crypto')
 const { requireGuest } = require('../a1/guest')
 const { restrictFuses, verifyFuses } = require('../a1/fuses')
+const { NODE: workerNode, MANIFEST: workerManifestName, WORKER_PACKAGE_TEXT, WORKER_SOURCES,
+  validateManifest: validateWorkerManifest, verifyWorkerTree } = require('./app/worker-package')
 
 const root = path.resolve(__dirname, '../..')
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex')
@@ -254,7 +256,8 @@ async function build() {
   }
   const store = path.join(root, 'experimental/message-artifacts/artifact-store.js')
   if (hash(fs.readFileSync(store)) !== 'e295c9c89cf04de6239cd20455a5cbf364ab953996b09815a94661aab625cd20') refuse()
-  for (const file of ['main.js', 'policy.js', 'peer-bootstrap.js', 'preload.js', 'renderer.js', 'index.html', 'style.css', 'inspect-boundary.ps1']) {
+  for (const file of ['main.js', 'policy.js', 'peer-bootstrap.js', 'shutdown.js', 'worker-package.js',
+    'worker-entry.cjs', 'preload.js', 'renderer.js', 'index.html', 'style.css', 'inspect-boundary.ps1']) {
     copy(path.join(__dirname, 'app', file), path.join('experimental/local-message-preparation/app', file))
   }
   copy(path.join(__dirname, 'app/package.json'), 'package.json')
@@ -279,11 +282,25 @@ async function build() {
     copy(source, relative)
   }
 
+  // Task1 source is an input, not replaced by a new coordinator or worker.
+  const processSources = {
+    'experimental/two-process-session/coordinator.js': '8f04df2bdb8f3c21324446554b2a699656bc2c22cfd32fa5c8d6de8565ee54b4',
+    'experimental/two-process-session/protocol.js': '47bb568e6a3d1194e254f2d0451dafc2547ba5ada07e794cbe22c86dddcb1570',
+    'experimental/two-process-session/worker.js': 'e2a650dd46033a8b0a0d132a1f0721fd936384ad182519e69761411b39b732f9',
+  }
+  for (const [relative, expectedHash] of Object.entries(processSources)) {
+    const source = path.join(root, relative)
+    inspect(source, false)
+    if (hash(fs.readFileSync(source)) !== expectedHash) refuse('PROCESS_SOURCE_PIN_MISMATCH')
+    copy(source, relative)
+  }
+
   const modules = path.join(root, 'node_modules')
   const signalRoot = installedPackage('@signalapp/libsignal-client', root)
   const expected = {
     'package.json': 'b5783355faf7bdd221067b6b9cc305a96e72a14501c123c8910d7e675da186a1',
     'dist/index.js': 'b37a4474bb084db142241fae74c2dfb74bd89441946f75ebc90f1b44b2cd1ce1',
+    'dist/index.d.ts': '049566a537ee60337af8ab40a5098d29dd2b1654711301cda564a70c01230688',
     'prebuilds/win32-x64/@signalapp+libsignal-client.node': '6532d45c189d37da4ef74a5b87c094951b7044d0f4061132d9ce5cd484d65cef',
   }
   for (const [file, expectedHash] of Object.entries(expected)) {
@@ -330,6 +347,55 @@ async function build() {
   }
   includePackage(signalRoot, '@signalapp/libsignal-client', '0.102.1')
   includePackage(protobufRoot, 'google-protobuf', '3.19.1')
+
+  // Plain Node cannot load ASAR. Stage a separate, exact physical worker closure
+  // and bind its complete manifest to bytes inside the verified application ASAR.
+  // No runtime, dependency or loose-checkout fallback is permitted.
+  if (process.execPath.toLowerCase() !== workerNode.path.toLowerCase()) refuse('WORKER_NODE_PATH_MISMATCH')
+  ancestors(path.dirname(workerNode.path))
+  if (inspect(workerNode.path, false).nlink !== 1 ||
+      hash(fs.readFileSync(workerNode.path)) !== workerNode.sha256) refuse('WORKER_NODE_PIN_MISMATCH')
+  const workerStage = path.join(destination, 'worker')
+  freshDirectory(workerStage)
+  const workerHashes = {}
+  for (const relative of Object.keys(sourceHashes).sort()) {
+    if (relative === 'package.json') continue // worker gets its fixed CommonJS scope below
+    if (!WORKER_SOURCES.includes(relative) && !relative.startsWith('node_modules/')) continue
+    const source = path.join(application, relative)
+    inspect(source, false)
+    const bytes = fs.readFileSync(source)
+    if (hash(bytes) !== sourceHashes[relative]) refuse('WORKER_SOURCE_MISMATCH')
+    const target = path.join(workerStage, relative)
+    ensureParents(path.dirname(target), workerStage)
+    fs.writeFileSync(target, bytes, { flag: 'wx' })
+    workerHashes[relative] = sourceHashes[relative]
+  }
+  fs.writeFileSync(path.join(workerStage, 'package.json'), WORKER_PACKAGE_TEXT, { flag: 'wx' })
+  workerHashes['package.json'] = hash(WORKER_PACKAGE_TEXT)
+  const workerManifest = validateWorkerManifest({ version: 1, purpose: 'finney-local-preparation-workers',
+    buildId, node: { ...workerNode }, files: workerHashes })
+  const workerManifestBytes = Buffer.from(JSON.stringify(workerManifest, null, 2) + '\n')
+  const workerManifestHash = hash(workerManifestBytes)
+  fs.writeFileSync(path.join(workerStage, workerManifestName), workerManifestBytes, { flag: 'wx' })
+  fs.writeFileSync(path.join(application, workerManifestName), workerManifestBytes, { flag: 'wx' })
+  sourceHashes[workerManifestName] = workerManifestHash
+  verifyWorkerTree(workerStage, workerManifest)
+  function installWorkerTree(packageRoot) {
+    verifyWorkerTree(workerStage, workerManifest)
+    const targetRoot = path.join(packageRoot, 'resources/finney-worker')
+    freshDirectory(targetRoot)
+    walk(workerStage, source => {
+      const relative = path.relative(workerStage, source).replaceAll(path.sep, '/')
+      const expectedHash = relative === workerManifestName ? workerManifestHash : workerHashes[relative]
+      const bytes = fs.readFileSync(source)
+      if (!expectedHash || hash(bytes) !== expectedHash) refuse('WORKER_STAGE_MISMATCH')
+      const target = path.join(targetRoot, relative)
+      ensureParents(path.dirname(target), targetRoot)
+      fs.writeFileSync(target, bytes, { flag: 'wx' })
+    })
+    verifyWorkerTree(targetRoot, workerManifest)
+    if (hash(fs.readFileSync(path.join(targetRoot, workerManifestName))) !== workerManifestHash) refuse('WORKER_MANIFEST_MISMATCH')
+  }
   phase = 'LOAD_ARCHIVE_TOOLS'
   const tools = loadArchiveTools()
   let archiveVerification
@@ -347,6 +413,8 @@ async function build() {
       win: { executableName: 'FinneyLocalPreparation', signAndEditExecutable: false },
       afterPack: async context => {
         archiveVerification = await preserveAndCompile(context, destination, application, sourceHashes, tools)
+        phase = 'INSTALL_VERIFIED_WORKER_CLOSURE'
+        installWorkerTree(context.appOutDir)
         phase = 'RESTRICT_FUSES'
         const executable = path.join(context.appOutDir, 'FinneyLocalPreparation.exe')
         fs.writeFileSync(executable, restrictFuses(fs.readFileSync(executable)))
@@ -366,8 +434,13 @@ async function build() {
     if (relative.startsWith('node_modules/') &&
         files['resources/app.asar.unpacked/' + relative] !== expectedHash) refuse()
   }
+  for (const [relative, expectedHash] of Object.entries({ ...workerHashes, [workerManifestName]: workerManifestHash })) {
+    if (files['resources/finney-worker/' + relative] !== expectedHash) refuse('WORKER_PACKAGE_MISMATCH')
+  }
+  verifyWorkerTree(path.join(packageRoot, 'resources/finney-worker'), workerManifest)
   fs.writeFileSync(path.join(destination, 'package-hashes.json'), JSON.stringify({
     buildId, node: process.version, electron: '44.3.0', libsignal: '0.102.1',
+    worker: { relativeRoot: 'resources/finney-worker', manifestSha256: workerManifestHash, manifest: workerManifest },
     dependencies, sourceHashes, files, archiveVerification, archiveToolPins: tools.pins, signed: false, tested: false, publish: false,
   }, null, 2) + '\n', { flag: 'wx' })
 }

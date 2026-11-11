@@ -94,12 +94,19 @@ function createPreparation({ getWindow, adapter }) {
   let calls = 0
   let pending = false
   let closing = false
+  let closePromise
   const failure = code => ({ ok: false, code })
   function close() {
     closing = true
+    if (closePromise) return closePromise
     const ownedAdapter = adapter
     adapter = null
-    try { if (ownedAdapter) ownedAdapter.close() } catch (_) {}
+    try { closePromise = Promise.resolve(ownedAdapter ? ownedAdapter.close() : null) }
+    catch (error) { closePromise = Promise.reject(error) }
+    // Failure paths may initiate close before main awaits it. Keep rejection
+    // handled without converting an unknown child lifecycle into success.
+    closePromise.catch(() => {})
+    return closePromise
   }
   return Object.freeze({
     close,

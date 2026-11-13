@@ -20,9 +20,14 @@ function stop({ normal }) {
 function main() {
   const admission = admitWorker(spawnSync)
   const { createWorker } = require('../../two-process-session/worker')
+  const { IDLE_TIMEOUT_MS, LIFETIME_MS } = require('../../two-process-session/protocol')
   let created = false
   createWorker({ channel: process, pid: process.pid, onStop: stop,
     onStopOrigin(origin) { stopOrigin = origin },
+    setTimer(callback, milliseconds) {
+      return setTimeout(callback, milliseconds === IDLE_TIMEOUT_MS ? 180000 :
+        milliseconds === LIFETIME_MS ? 600000 : milliseconds)
+    },
     async createEndpoint({ endpoint, run, address }) {
       if (created || endpoint !== admission.endpoint || run !== admission.runId ||
           address !== `two-process-${run}-${endpoint}`) throw new Error('ENDPOINT_FAILED')

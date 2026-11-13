@@ -80,7 +80,7 @@ async function main() {
     child.unref()
     child.stdout.unref()
     child.stderr.unref()
-  }, 300000)
+  }, 720000)
   child.on('error', () => {
     clearTimeout(timer)
     record.status = 'LAUNCH_FAILED'

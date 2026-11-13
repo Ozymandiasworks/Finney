@@ -1,5 +1,7 @@
 'use strict'
 
+const { LIFETIME_MS } = require('../../two-process-session/protocol')
+
 function unavailable() {
   const error = new Error('PEER_PREPARATION_UNAVAILABLE')
   error.code = 'PEER_PREPARATION_UNAVAILABLE'
@@ -41,6 +43,9 @@ function createPeerBootstrap({ createCoordinator, spawnChild, runId, onUnavailab
   }
 
   coordinator = createCoordinator({ run: runId,
+    setTimer(callback, milliseconds) {
+      return setTimeout(callback, milliseconds === LIFETIME_MS ? 600000 : milliseconds)
+    },
     spawnChild(endpoint) {
       if (closed) unavailable()
       const child = spawnChild(endpoint)

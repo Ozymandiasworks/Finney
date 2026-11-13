@@ -286,7 +286,7 @@ async function build() {
   const processSources = {
     'experimental/two-process-session/coordinator.js': '8f04df2bdb8f3c21324446554b2a699656bc2c22cfd32fa5c8d6de8565ee54b4',
     'experimental/two-process-session/protocol.js': '47bb568e6a3d1194e254f2d0451dafc2547ba5ada07e794cbe22c86dddcb1570',
-    'experimental/two-process-session/worker.js': 'e2a650dd46033a8b0a0d132a1f0721fd936384ad182519e69761411b39b732f9',
+    'experimental/two-process-session/worker.js': 'b268c0f9510a0d7eaca81a0c0fc9f57dbc689cb45ec251bd3b0d1cd5c6bc8a34',
   }
   for (const [relative, expectedHash] of Object.entries(processSources)) {
     const source = path.join(root, relative)

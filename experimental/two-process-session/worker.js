@@ -9,9 +9,10 @@ const {
 // Pure service core. Only child-entry.cjs supplies a real process/native endpoint.
 // The factory's bindPeer facade converts its address string into ProtocolAddress.
 function createWorker({ channel, createEndpoint, pid, setTimer = setTimeout,
-  clearTimer = clearTimeout, onStop } = {}) {
+  clearTimer = clearTimeout, onStop, onStopOrigin } = {}) {
   if (!channel || typeof channel.on !== 'function' || typeof channel.send !== 'function' ||
       typeof createEndpoint !== 'function' || typeof onStop !== 'function' ||
+      (onStopOrigin !== undefined && typeof onStopOrigin !== 'function') ||
       !Number.isSafeInteger(pid) || pid < 1 || pid > 0xffffffff) {
     throw new Error('INVALID_WORKER')
   }
@@ -38,7 +39,7 @@ function createWorker({ channel, createEndpoint, pid, setTimer = setTimeout,
     try { owned.close(); return true } catch (_) { return false }
   }
 
-  function stop(normal, code) {
+  function stop(normal, code, origin = 'OTHER') {
     if (stopped) return
     stopped = true
     phase = 'closed'
@@ -49,13 +50,16 @@ function createWorker({ channel, createEndpoint, pid, setTimer = setTimeout,
     // Never invoke close while create/bind/prepare/read/receive is unresolved.
     // Production may exit immediately on failure; this does not promise a graceful
     // endpoint close or deterministic zeroization after a timed-out native call.
-    if (!release()) { normal = false; code = 'ENDPOINT_FAILED' }
+    if (!release()) { normal = false; code = 'ENDPOINT_FAILED'; origin = 'OTHER' }
+    const terminalOrigin = normal ? 'NORMAL' :
+      ['IDLE', 'LIFETIME', 'OPERATION', 'SEND'].includes(origin) ? origin : 'OTHER'
+    try { if (onStopOrigin) onStopOrigin(terminalOrigin) } catch (_) {}
     try { onStop(Object.freeze({ normal, code })) } catch (_) {}
   }
 
   function idle() {
     clear(idleTimer)
-    if (!stopped) idleTimer = setTimer(() => stop(false, 'TIMEOUT'), IDLE_TIMEOUT_MS)
+    if (!stopped) idleTimer = setTimer(() => stop(false, 'TIMEOUT', 'IDLE'), IDLE_TIMEOUT_MS)
   }
 
   function fail() { stop(false, 'ENDPOINT_FAILED') }
@@ -88,7 +92,7 @@ function createWorker({ channel, createEndpoint, pid, setTimer = setTimeout,
       if (terminal) stop(message.ok === true, message.ok === true ? 'SHUTDOWN' : 'ENDPOINT_FAILED')
       else idle()
     }
-    sendTimer = setTimer(() => stop(false, 'TIMEOUT'), SEND_TIMEOUT_MS)
+    sendTimer = setTimer(() => stop(false, 'TIMEOUT', 'SEND'), SEND_TIMEOUT_MS)
     try {
       const accepted = channel.send(wire, error => {
         // A double callback is a failed channel contract; never admit more work.
@@ -208,7 +212,7 @@ function createWorker({ channel, createEndpoint, pid, setTimer = setTimeout,
     nextSequence += 1
     pending = true
     clear(idleTimer)
-    operationTimer = setTimer(() => stop(false, 'TIMEOUT'), OPERATION_TIMEOUT_MS)
+    operationTimer = setTimer(() => stop(false, 'TIMEOUT', 'OPERATION'), OPERATION_TIMEOUT_MS)
     // execute contains every asynchronous rejection; there is no command queue.
     void execute(request)
   }
@@ -216,7 +220,7 @@ function createWorker({ channel, createEndpoint, pid, setTimer = setTimeout,
   channel.on('message', message)
   channel.on('disconnect', fail)
   channel.on('error', fail)
-  lifetimeTimer = setTimer(() => stop(false, 'TIMEOUT'), LIFETIME_MS)
+  lifetimeTimer = setTimer(() => stop(false, 'TIMEOUT', 'LIFETIME'), LIFETIME_MS)
   idle()
   if (!channel.connected) fail()
   return Object.freeze({ close() { stop(false, 'CLOSED') } })

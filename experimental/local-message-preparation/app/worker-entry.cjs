@@ -5,10 +5,14 @@ const { spawnSync } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
 const { admitWorker } = require('./worker-package')
 
+const timeoutExitCodes = Object.freeze({ IDLE: 64, LIFETIME: 65, OPERATION: 66, SEND: 67 })
+let stopOrigin = 'OTHER'
+
 function stop({ normal }) {
-  process.exitCode = normal ? 0 : 1
+  process.exitCode = normal ? 0 :
+    Object.hasOwn(timeoutExitCodes, stopOrigin) ? timeoutExitCodes[stopOrigin] : 1
   try { if (process.connected) process.disconnect() } catch (_) { process.exitCode = 1 }
-  if (!normal) process.exit(1)
+  if (!normal) process.exit(process.exitCode)
   // A successful shutdown response is not OS exit evidence. Normal exit is
   // natural; the coordinator must independently observe this child's exit.
 }
@@ -18,6 +22,7 @@ function main() {
   const { createWorker } = require('../../two-process-session/worker')
   let created = false
   createWorker({ channel: process, pid: process.pid, onStop: stop,
+    onStopOrigin(origin) { stopOrigin = origin },
     async createEndpoint({ endpoint, run, address }) {
       if (created || endpoint !== admission.endpoint || run !== admission.runId ||
           address !== `two-process-${run}-${endpoint}`) throw new Error('ENDPOINT_FAILED')

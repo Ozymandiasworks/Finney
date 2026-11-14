@@ -4,11 +4,48 @@ Separate Windows x64 lab prototype under experimental only. It is not activated 
 Production Gate 1 remains blocked. Execution requires a bounded authorization and the admitted
 offline lab. No real identities, funds, wallet data or secrets belong here.
 
-The Task2 two-process window integration is a source proposal pending Work's targeted
-boundary review. OM accepted Task1 only as input for drafting this proposal. Its
-new build and packaged runtime have not been executed. Earlier same-key window,
-native-core and pure-adapter results below have separate scopes and do not qualify
-this integration. A future package requires a fresh build ID and exact manifest.
+The earlier Task2 proposal status and older test results below are historical. Current scoped
+source and package evidence is summarized here; it does not establish full A1 acceptance. A later
+changed-source package requires separate authorization, a fresh build ID and an exact manifest.
+
+## Current status — 2026-11-13 (America/Chicago)
+
+Backend API source integration commit: e759adfb09b3e0a38bb3927657a165127b158108.
+It adds trusted-store inspectCommitted(ids) and rebinds only the exact store source hash in build.js.
+One host Node v16.20.2 real-filesystem invocation on F passed 8/8 cases; independent review21 cleared
+those exact bytes for source integration and a host-only handoff. The qualification harness, contract
+and fixtures remain one-shot F artifacts, not portable repository tests. Their source and evidence
+are pinned in F:/Finney/WORK/20261111_TWO_PROCESS_670970da/REVIEW_INPUTS/REVIEW21_CLEARED_METADATA_SOURCE_INTEGRATION_01_20261113_V1/source_manifest.json.
+
+The last working VM package is 59741da6552a4418bc57a558a26cfea3, corresponding to prior source commit
+8c520b17b2fcb3651c648cc09e28962e7974cf06 and old store SHA-256
+e295c9c89cf04de6239cd20455a5cbf364ab953996b09815a94661aab625cd20.
+Task86 observed the controlled host-pending, sharing-Disabled, then Enter sequence: h succeeded,
+empty input returned INVALID_REQUEST, i succeeded, and history contained 2 rows after 3 of 20 attempts.
+Parent PID3780 exited 0. Application-reported direct children PID7476 and PID1772 acknowledged shutdown
+and had observed code-zero exits, no signals and no termination requests. These are scoped application
+and host-projection observations, not independent OS/descendant/isolation or whole-alpha acceptance.
+Original guest file hashes and a complete parsed result remain unmeasured. The preserved receipt is
+F:/Finney/WORK/20261111_TWO_PROCESS_670970da/REVIEW_INPUTS/SINGLE_LINE_DISABLED_FIRST_PACKAGED_GUI_01_20261112_V1/OM_DELIVERY_VERIFICATION_V1.json
+(2609 bytes; SHA-256 9084e8444349b4ab65dfd7490c994940685d62641c87cb1dbe902bb166ceb5a2).
+No VM/API package build or GUI run has been performed for the new API source commit.
+
+The fixed packaged human-use timings are 180 seconds worker idle, 600 seconds child/coordinator
+lifetime, and 720 seconds collector timeout. Core 30-second idle/120-second lifetime defaults and
+other short bounds are unchanged. All are cooperative; none proves hard OS/blocked-I/O deadlines,
+erasure or crash durability.
+
+For known IDs and the same root/context, the trusted store can integrity-read retained opaque bytes.
+inspectCommitted returns only IDs, sizes and COMMITTED_CIPHERTEXT. It adds no retained-list discovery,
+index/list persistence, decryption, private-key/session recovery, preparation-time verification,
+delivery or durable outbox. Each application launch still creates a fresh run, keys and root; no
+automatic cross-run restore is added.
+
+There is no GUI/renderer/IPC bridge for inspectCommitted. The trusted worker owns the store; paths,
+the raw store, Node capabilities and keys must not be exposed to the renderer. GUI work remains
+owner-controlled; a future reviewed bridge and changed-source build are separate work. No replay of
+unchanged typing, transfer, VM-native smoke or full suites is recommended. A fresh build ID is needed
+only if a later changed-source build is authorized. Gate 1 remains blocked and A1 incomplete.
 
 ## Behavior and limits
 
@@ -36,8 +73,10 @@ This is a local native API and storage experiment with two synthetic client proc
 Fixture pins bind generated keys, not actual people, contacts or wallet addresses. There is no
 external send/delivery operation, stamp, wallet, transport, recovery protocol or spending authority.
 Private keys, private prekeys and session records stay inside their owning child; no private-state export or
-disk persistence is added. Retained ciphertext is not recoverable by a fresh run. Failures preserve
-partial ciphertext and produce fixed codes only. There is no automatic retry, rollback or deletion.
+disk persistence is added. A fresh application run does not restore prior clients or keys. Retained
+opaque ciphertext can be integrity-read for known IDs/root/context; that is not decryption or
+private-key/session recovery. Failures preserve partial ciphertext and produce fixed codes only.
+There is no automatic retry, rollback or deletion.
 
 The bootstrap bridges prepare(text) to coordinator.exchange('client-a', text), and forwards the
 coordinator's idempotent asynchronous close result. Window close and before-quit seal admission
@@ -48,10 +87,12 @@ its app-only 10-second reporting cap changes none of Task1's limits. The record 
 later Electron termination or descendant containment. Startup cancellation, child/IPC failure,
 idle/lifetime expiry and ambiguous delivery release no late success and never reopen the pair.
 
-Task1 remains unchanged: 20 attempts, one exchange in flight, 23 requests per child, 10-second
-request/operation/send deadlines, 30-second child idle, 120-second lifetime and 3-second exit
-observation phases. Empty input is refused before preparation; it still consumes the existing
-preload/UI attempt budget. Waits beyond the child idle window can end this short-lived experiment.
+Task1 core defaults remain unchanged: 20 attempts, one exchange in flight, 23 requests per child,
+10-second request/operation/send deadlines, 30-second child idle, 120-second lifetime and 3-second
+exit observation phases. The packaged human-use overrides are the 180-second idle and 600-second
+lifetime values stated above; other short bounds remain unchanged. Empty input is refused before
+preparation; it still consumes the existing preload/UI attempt budget. Waits beyond the packaged
+child idle window can end this short-lived experiment.
 
 Main and sandbox preload independently enforce 20 calls (including invalid admitted calls),
 one in flight without a queue, well-formed Unicode and both 1,024-code-unit and 1,024-byte limits.
@@ -110,7 +151,8 @@ Run from C:\FinneyA1Lab\source with the pinned installed Node v24.19.0:
     node experimental/local-message-preparation/test/packaged-smoke.js <that-build-id>
 
 These commands are documentation, not execution approval. The Node native smoke already passed;
-do not repeat it. A new packaged Electron native check is distinct.
+do not repeat it. A changed-source package/check needs a separate bounded authorization; unchanged
+native or input qualification is not replayed to reconfirm old passes.
 
 The builder uses installed Electron 44.3.0 and the exact observed libsignal-client 0.102.1
 package, entry and Windows x64 native binary hashes. It explicitly includes the already locked
@@ -147,16 +189,17 @@ Electron/worker startup. The worker layout, separate admission contract and revi
 obligations are in TASK2_PACKAGING.md.
 Historical packages, manifests, shortcuts and the earlier pending VM milestone remain unchanged.
 
-Build refuses if the unpacked closure differs. The new peer-backed build is unexecuted and must
-produce a fresh package-hashes.json covering its actual source and runtime closure. The old V4
-manifest and archive below cannot identify this new package. Actual closure availability, packager exclusions,
-native dependency/ASAR resolution and Electron ABI were exercised only by the recorded V4 build
-and single synthetic operation below; that evidence does not generalize to other packages or faults.
+Build refuses if the unpacked closure differs. The bounded later peer-package observation is
+summarized above. Any future changed-source build must produce a fresh package-hashes.json covering
+its actual source and runtime closure. The old V4 manifest and archive below identify V4 only. Its
+closure, packager, native dependency/ASAR and Electron ABI evidence does not generalize to other
+packages or faults; the later peer-package observation has only its separately stated scope.
 
 The one-launch packaged collector verifies the recorded package hashes/fuses and preserves raw
 bounded stdout/stderr plus a result record. The operator enters synthetic text and closes normally.
-It does not inject renderer scripts or add a privileged test IPC. Five-minute timeout or output
-overflow is inconclusive; timeout preserves the process for inspection and never kills it.
+It does not inject renderer scripts or add a privileged test IPC. The 720-second cooperative
+collector timeout or output overflow is inconclusive; timeout preserves the process for inspection
+and never kills it.
 Its readiness line is application metadata, not independent boundary or positive-UI evidence.
 
 ## Historical contract evidence and remaining validation groups
@@ -267,9 +310,9 @@ That historical single case imported only the pure bootstrap, policy and adapter
 Endpoint doubles covered independent addresses/stores and copied pins before binding, authorized
 main-frame/request admission, metadata-only success, limits, terminal failure, and shutdown during
 each awaited creation, binding and preparation stage. It imported no client, native package,
-profile, filesystem store or Electron application. Packaged/UI/native execution, actual recovery,
-effective isolation and independent boundary review remain separate and pending.
+profile, filesystem store or Electron application. That pure case supplies no packaged/UI/native
+execution, actual recovery, effective isolation or independent boundary-review evidence.
 
 Task2 replaces that bootstrap-specific test with coordinator/process-double cases. The historical
-counts above are preserved evidence for the older code; current results are in this proposal's
-HANDOFF.md and TEST_RESULTS.txt and do not qualify the unexecuted Windows package.
+counts above are preserved evidence for the older code. The proposal's HANDOFF.md and TEST_RESULTS.txt
+do not by themselves qualify a later Windows package; the scoped later observation is summarized above.

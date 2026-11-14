@@ -1,6 +1,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { isProxy } = require('node:util').types
 
 const MAX_ARTIFACT_BYTES = 1024 * 1024
 const ID = /^[0-9a-f]{64}$/
@@ -165,6 +166,34 @@ function createArtifactStore(options, io = fs) {
       })
     },
     get(id) { return guarded(() => readArtifact(id)) },
+    inspectCommitted(ids) {
+      return guarded(() => {
+        if (isProxy(ids) || !Array.isArray(ids) ||
+            Object.getPrototypeOf(ids) !== Array.prototype) refuse('ARTIFACT_INVALID_IDS')
+        const descriptors = Object.getOwnPropertyDescriptors(ids)
+        const length = descriptors.length.value
+        if (length > 20 || Reflect.ownKeys(descriptors).length !== length + 1) {
+          refuse('ARTIFACT_INVALID_IDS')
+        }
+        const requested = []
+        const seen = new Set()
+        for (let index = 0; index < length; index += 1) {
+          if (!Object.hasOwn(descriptors, index)) refuse('ARTIFACT_INVALID_IDS')
+          const descriptor = descriptors[index]
+          if (!Object.hasOwn(descriptor, 'value') ||
+              typeof descriptor.value !== 'string' || descriptor.value.length !== 64 ||
+              !ID.test(descriptor.value) || seen.has(descriptor.value)) {
+            refuse('ARTIFACT_INVALID_IDS')
+          }
+          seen.add(descriptor.value)
+          requested.push(descriptor.value)
+        }
+        return Object.freeze(requested.map(id => {
+          const bytes = readArtifact(id)
+          return Object.freeze({ id, ciphertextBytes: bytes.length, state: 'COMMITTED_CIPHERTEXT' })
+        }))
+      })
+    },
   })
 }
 

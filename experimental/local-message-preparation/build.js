@@ -255,7 +255,7 @@ async function build() {
     sourceHashes[relative.replaceAll(path.sep, '/')] = hash(bytes)
   }
   const store = path.join(root, 'experimental/message-artifacts/artifact-store.js')
-  if (hash(fs.readFileSync(store)) !== 'e295c9c89cf04de6239cd20455a5cbf364ab953996b09815a94661aab625cd20') refuse()
+  if (hash(fs.readFileSync(store)) !== 'f732d30f262562ce4310c20e3beaf7eca93f40f2de78bd8ab71a3e3c5ba951fa') refuse()
   for (const file of ['main.js', 'policy.js', 'peer-bootstrap.js', 'shutdown.js', 'worker-package.js',
     'worker-entry.cjs', 'preload.js', 'renderer.js', 'index.html', 'style.css', 'inspect-boundary.ps1']) {
     copy(path.join(__dirname, 'app', file), path.join('experimental/local-message-preparation/app', file))

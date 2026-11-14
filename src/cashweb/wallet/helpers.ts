@@ -1,8 +1,8 @@
-import { Utxo } from '../types/utxo'
+import type { Utxo } from '../types/utxo'
 
 export function calcUtxoId(outpoint: { txId: string; outputIndex: number }) {
-  if (!outpoint.txId === undefined || !outpoint.outputIndex === undefined) {
-    throw new Error(`Missing values ${JSON.stringify(outpoint)}`)
+  if (outpoint.txId === undefined || outpoint.outputIndex === undefined) {
+    throw new Error('Missing values')
   }
   return outpoint.txId + '_' + outpoint.outputIndex
 }

@@ -8,7 +8,7 @@ The earlier Task2 proposal status and older test results below are historical. C
 source and package evidence is summarized here; it does not establish full A1 acceptance. A later
 changed-source package requires separate authorization, a fresh build ID and an exact manifest.
 
-## Current status — 2026-11-13 (America/Chicago)
+## Current status - 2026-11-13 (America/Chicago)
 
 Backend API source integration commit: e759adfb09b3e0a38bb3927657a165127b158108.
 It adds trusted-store inspectCommitted(ids) and rebinds only the exact store source hash in build.js.
@@ -16,6 +16,13 @@ One host Node v16.20.2 real-filesystem invocation on F passed 8/8 cases; indepen
 those exact bytes for source integration and a host-only handoff. The qualification harness, contract
 and fixtures remain one-shot F artifacts, not portable repository tests. Their source and evidence
 are pinned in F:/Finney/WORK/20261111_TWO_PROCESS_670970da/REVIEW_INPUTS/REVIEW21_CLEARED_METADATA_SOURCE_INTEGRATION_01_20261113_V1/source_manifest.json.
+
+A separate portable regression now lives at experimental/message-artifacts/inspect-committed.test.cjs.
+It requires a fresh absolute fixture-root argument and retains its synthetic fixtures. One host
+Node v16.20.2 invocation against the committed store passed 8/8 (0 failed/skipped, 2597 ms).
+These are the same eight behavioral cases as the preserved historical F qualification: two
+focused invocations in this window, not 16 unique tests. The new test is not covered by review21
+and adds no packaged, GUI/IPC or private-recovery qualification.
 
 The last working VM package is 59741da6552a4418bc57a558a26cfea3, corresponding to prior source commit
 8c520b17b2fcb3651c648cc09e28962e7974cf06 and old store SHA-256

@@ -1,7 +1,7 @@
 import P from 'bluebird'
 import assert from 'assert'
 
-import { calcUtxoId, selectUnspentUtxoIds } from './helpers'
+import { calcUtxoId, parseLiveUtxoIds, selectUnspentUtxoIds } from './helpers'
 
 import {
   Address,
@@ -377,14 +377,7 @@ export class Wallet {
     const currentByAddress = new Map<string, Set<string>>()
     for (const address of [...new Set(utxos.map(utxo => utxo.address))]) {
       const response = await chronikClient.address(address).utxos()
-      currentByAddress.set(
-        address,
-        new Set(
-          response.utxos.map(
-            utxo => `${utxo.outpoint.txid}_${utxo.outpoint.outIdx}`,
-          ),
-        ),
-      )
+      currentByAddress.set(address, new Set(parseLiveUtxoIds(response)))
     }
 
     return utxos.map((utxo, idx) => {

@@ -2,74 +2,14 @@
 import level, { LevelDB } from 'level'
 import { join } from 'path'
 
-import { UtxoStore, UtxoResult, UtxoReturnResult } from './storage'
+import { UtxoStore } from './storage'
+import { OutpointIterator } from './outpoint-iterator'
 import { calcUtxoId } from '../helpers'
 import { Utxo, UtxoId } from 'src/cashweb/types/utxo'
 
 const metadataKeys = {
   schemaVersion: 'schemaVersion',
   lastServerTime: 'lastServerTime',
-}
-
-class OutpointIterator implements AsyncIterableIterator<Utxo> {
-  iterator: any
-  db: LevelDB
-  onlyFrozen: boolean
-
-  constructor(db: LevelDB, onlyFrozen = false) {
-    this.db = db
-    this.onlyFrozen = onlyFrozen
-  }
-
-  async next(): Promise<IteratorResult<Utxo>> {
-    const value = await new Promise<void | Utxo>((resolve, reject) => {
-      this.iterator.next((error: Error, key: string, value: string) => {
-        if (error) {
-          reject(error)
-        }
-        if (!key) {
-          this.iterator.end((error: Error) => {
-            if (error) {
-              reject(error)
-            }
-            resolve()
-          })
-          resolve()
-          return
-        }
-        const parsedOutpoint: Utxo = JSON.parse(value)
-        resolve(parsedOutpoint)
-      })
-    })
-    if (!value) {
-      return new UtxoReturnResult()
-    }
-    if (!this.onlyFrozen && value.frozen) {
-      return this.next()
-    }
-    if (this.onlyFrozen && !value.frozen) {
-      return this.next()
-    }
-
-    return new UtxoResult(value)
-  }
-
-  async return(): Promise<IteratorResult<Utxo>> {
-    return new Promise((resolve, reject) => {
-      this.iterator.end((error: Error) => {
-        this.db.close()
-        if (error) {
-          reject(error)
-        }
-        resolve({ done: true, value: undefined })
-      })
-    })
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<Utxo> {
-    this.iterator = this.db.iterator({})
-    return this
-  }
 }
 
 const currentSchemaVersion = 1

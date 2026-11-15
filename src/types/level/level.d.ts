@@ -1,6 +1,10 @@
 declare module 'level' {
   export class LevelDBIterator {
-    next(): Promise<string>
+    next(
+      callback: (error: Error | null, key?: string, value?: string) => void,
+    ): void
+    next(): Promise<[string, string] | undefined>
+    end(callback: (error?: Error | null) => void): void
     end(): Promise<void>
   }
 
@@ -11,7 +15,7 @@ declare module 'level' {
 
     close(): Promise<void>
     clear(): Promise<void>
-    iterator(options: Record<string, unknown>): Promise<LevelDBIterator>
+    iterator(options: Record<string, unknown>): LevelDBIterator
   }
 
   function level(localtion: string): LevelDB

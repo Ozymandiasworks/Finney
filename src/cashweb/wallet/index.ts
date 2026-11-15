@@ -1,7 +1,7 @@
 import P from 'bluebird'
 import assert from 'assert'
 
-import { calcUtxoId } from './helpers'
+import { calcUtxoId, selectUnspentUtxoIds } from './helpers'
 
 import {
   Address,
@@ -420,10 +420,8 @@ export class Wallet {
         return [utxo]
       })
       const utxosAreUnspent = await this.checkAndFixUtxos(storageUtxos)
-      utxosAreUnspent.forEach((isUnspent, idx) => {
-        if (isUnspent) {
-          this.unfreezeUtxo(utxoIds[idx])
-        }
+      selectUnspentUtxoIds(storageUtxos, utxosAreUnspent).forEach(utxoId => {
+        this.unfreezeUtxo(utxoId)
       })
     } catch (err) {
       console.error('error fixing UTXOs', err, utxoIds)

@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { MessageStore, MessageResult, MessageReturnResult } from './storage'
+import { MessageStore } from './storage'
+import { MessageIterator } from './message-iterator'
 import { MessageWrapper } from 'src/cashweb/types/messages'
 import level, { LevelDB } from 'level'
 import { join } from 'path'
@@ -7,60 +8,6 @@ import { join } from 'path'
 const metadataKeys = {
   schemaVersion: 'schemaVersion',
   lastServerTime: 'lastServerTime',
-}
-
-class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
-  iterator: any
-  db: LevelDB
-
-  constructor(db: LevelDB) {
-    this.db = db
-  }
-
-  async next(): Promise<IteratorResult<MessageWrapper>> {
-    const value = await new Promise<void | MessageWrapper>(
-      (resolve, reject) => {
-        this.iterator.next((error: Error, key: string, value: string) => {
-          if (error) {
-            reject(error)
-          }
-          if (!key) {
-            this.iterator.end((error: Error) => {
-              if (error) {
-                reject(error)
-              }
-              resolve()
-            })
-            resolve()
-            return
-          }
-          const parsedValue: MessageWrapper = JSON.parse(value)
-          resolve(parsedValue)
-        })
-      },
-    )
-    if (!value) {
-      return new MessageReturnResult()
-    }
-    return new MessageResult(value)
-  }
-
-  async return(): Promise<IteratorResult<MessageWrapper>> {
-    return new Promise((resolve, reject) => {
-      this.iterator.end((error: Error) => {
-        this.db.close()
-        if (error) {
-          reject(error)
-        }
-        resolve({ done: true, value: undefined })
-      })
-    })
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<MessageWrapper> {
-    this.iterator = this.db.iterator({})
-    return this
-  }
 }
 
 const currentSchemaVersion = 1
@@ -192,7 +139,7 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async getIterator(): Promise<AsyncIterableIterator<MessageWrapper>> {
-    return new MessageIterator(this.db)
+    return new MessageIterator(this.db, metadataKeys.lastServerTime)
   }
 
   /**

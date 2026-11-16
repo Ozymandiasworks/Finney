@@ -23,7 +23,7 @@ export class MessageReturnResult
 
 export interface MessageStore {
   getMessage(payloadDigest: string): Promise<MessageWrapper | undefined>
-  saveMessage(message: MessageWrapper): void
+  saveMessage(message: MessageWrapper): Promise<void>
   deleteMessage(payloadDigest: string): void
   mostRecentMessageTime(newLastServerTime?: number): Promise<number>
   getIterator(): Promise<AsyncIterableIterator<MessageWrapper>>

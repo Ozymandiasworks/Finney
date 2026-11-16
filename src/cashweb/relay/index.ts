@@ -1449,7 +1449,7 @@ export class RelayClient extends ReadOnlyRelayClient {
           if (!message) {
             return
           }
-          this.messageStore.saveMessage(message)
+          await this.messageStore.saveMessage(message)
           return message
         },
         20,

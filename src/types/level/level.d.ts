@@ -1,4 +1,8 @@
 declare module 'level' {
+  export type LevelDBBatchOperation =
+    | { type: 'put'; key: string; value: string }
+    | { type: 'del'; key: string }
+
   export class LevelDBIterator {
     next(
       callback: (error: Error | null, key?: string, value?: string) => void,
@@ -10,6 +14,7 @@ declare module 'level' {
 
   export class LevelDB {
     put(key: string, value: string): Promise<void>
+    batch(operations: LevelDBBatchOperation[]): Promise<void>
     get(key: string): Promise<string>
     del(key: string): Promise<void>
 

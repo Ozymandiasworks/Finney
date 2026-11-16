@@ -3,7 +3,7 @@ import { MessageStore } from './storage'
 import { MessageIterator } from './message-iterator'
 import { closeDatabases } from './close-databases'
 import { MessageWrapper } from 'src/cashweb/types/messages'
-import level, { LevelDB } from 'level'
+import level, { LevelDB, LevelDBBatchOperation } from 'level'
 import { join } from 'path'
 
 const metadataKeys = {
@@ -19,6 +19,9 @@ export class LevelMessageStore implements MessageStore {
   private schemaVersion?: number
   private openedDb?: LevelDB
   private openedMetadataDb?: LevelDB
+  private pendingWrites: Promise<void> = Promise.resolve()
+  private closing = false
+  private closePromise?: Promise<void>
 
   constructor(location: string) {
     this.messageDbLocation = join(location, 'messages')
@@ -26,6 +29,9 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async Open() {
+    if (this.closing) {
+      throw new Error('Relay message store is closing or closed')
+    }
     this.openedDb = level(this.messageDbLocation)
     this.openedMetadataDb = level(this.metadataDbLocation)
 
@@ -40,7 +46,25 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async Close() {
-    await closeDatabases(this.openedDb, this.openedMetadataDb)
+    if (!this.closePromise) {
+      this.closing = true
+      this.closePromise = this.pendingWrites.then(() =>
+        closeDatabases(this.openedDb, this.openedMetadataDb),
+      )
+    }
+    await this.closePromise
+  }
+
+  private queueWrite<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.closing) {
+      return Promise.reject(new Error('Relay message store is closing or closed'))
+    }
+    const pending = this.pendingWrites.then(operation)
+    this.pendingWrites = pending.then(
+      () => undefined,
+      () => undefined,
+    )
+    return pending
   }
 
   get db() {
@@ -79,33 +103,47 @@ export class LevelMessageStore implements MessageStore {
 
   async saveMessage(messageWrapper: MessageWrapper): Promise<void> {
     const index = messageWrapper.index
-    await this.mostRecentMessageTime(messageWrapper.message.serverTime)
-    await this.db.put(index, JSON.stringify(messageWrapper))
+    const value = JSON.stringify(messageWrapper)
+    const serverTime = messageWrapper.message.serverTime
+    const outbound = messageWrapper.outbound || messageWrapper.message.outbound
+    return this.queueWrite(async () => {
+      const operations: LevelDBBatchOperation[] = [
+        { type: 'put', key: index, value },
+      ]
+      if (!outbound) {
+        const lastServerTime = await this.readLastServerTime()
+        if (serverTime && serverTime > lastServerTime) {
+          operations.push({
+            type: 'put',
+            key: metadataKeys.lastServerTime,
+            value: JSON.stringify(serverTime),
+          })
+        }
+      }
+      await this.db.batch(operations)
+    })
   }
 
   async mostRecentMessageTime(newLastServerTime?: number): Promise<number> {
-    const jsonNewLastServerTime = JSON.stringify(newLastServerTime || 0)
+    return this.queueWrite(async () => {
+      const lastServerTime = await this.readLastServerTime()
+      if (newLastServerTime && newLastServerTime > lastServerTime) {
+        await this.db.put(
+          metadataKeys.lastServerTime,
+          JSON.stringify(newLastServerTime),
+        )
+        return newLastServerTime
+      }
+      return lastServerTime
+    })
+  }
+
+  private async readLastServerTime(): Promise<number> {
     try {
-      const lastServerTimeString: string = await this.db.get(
-        metadataKeys.lastServerTime,
-      )
-      const lastServerTime = JSON.parse(lastServerTimeString)
-      if (!lastServerTime) {
-        await this.db.put(metadataKeys.lastServerTime, jsonNewLastServerTime)
-      }
-      if (!newLastServerTime) {
-        return JSON.parse(lastServerTime)
-      }
-      if (lastServerTime < newLastServerTime) {
-        await this.db.put(metadataKeys.lastServerTime, jsonNewLastServerTime)
-      }
-      return Math.max(newLastServerTime, lastServerTime)
+      const value = await this.db.get(metadataKeys.lastServerTime)
+      return JSON.parse(value) || 0
     } catch (err: any) {
       if (err.type === 'NotFoundError') {
-        if (newLastServerTime) {
-          await this.db.put(metadataKeys.lastServerTime, jsonNewLastServerTime)
-          return newLastServerTime
-        }
         return 0
       }
       throw err

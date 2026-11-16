@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { MessageStore } from './storage'
 import { MessageIterator } from './message-iterator'
+import { closeDatabases } from './close-databases'
 import { MessageWrapper } from 'src/cashweb/types/messages'
 import level, { LevelDB } from 'level'
 import { join } from 'path'
@@ -39,7 +40,7 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async Close() {
-    this.db.close()
+    await closeDatabases(this.openedDb, this.openedMetadataDb)
   }
 
   get db() {

@@ -163,9 +163,14 @@ export class LevelUtxoStore implements UtxoStore {
   }
 
   async loadData(): Promise<void> {
+    const staged = new Map<UtxoId, Utxo>()
     const outpointIterator = await this.utxosIter()
     for await (const outpoint of outpointIterator) {
-      this.cache.set(calcUtxoId(outpoint), outpoint)
+      staged.set(calcUtxoId(outpoint), outpoint)
+    }
+    // Publish only after the complete load succeeds.
+    for (const [id, outpoint] of staged) {
+      this.cache.set(id, outpoint)
     }
   }
 

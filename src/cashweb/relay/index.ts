@@ -656,7 +656,7 @@ export class RelayClient extends ReadOnlyRelayClient {
         digest,
       },
     })
-    this.messageStore.deleteMessage(digest)
+    await this.messageStore.deleteMessage(digest)
   }
 
   async putProfile(address: string, metadata: SignedPayload) {

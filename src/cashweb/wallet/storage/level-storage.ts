@@ -4,6 +4,7 @@ import { join } from 'path'
 
 import { UtxoStore } from './storage'
 import { OutpointIterator } from './outpoint-iterator'
+import { closeDatabases } from '../../relay/storage/close-databases'
 import { calcUtxoId } from '../helpers'
 import { Utxo, UtxoId } from 'src/cashweb/types/utxo'
 
@@ -19,6 +20,7 @@ export class LevelUtxoStore implements UtxoStore {
   private metadataDbLocation: string
   private schemaVersion?: number
   private openedDb?: LevelDB
+  private openedMetadataDb?: LevelDB
   private cache: Map<UtxoId, Utxo>
   private deletedUtxos: Set<UtxoId>
 
@@ -37,23 +39,46 @@ export class LevelUtxoStore implements UtxoStore {
   }
 
   async Open() {
-    this.openedDb = level(this.utxoDbLocation)
-    const dbSchemaVersion = await this.getSchemaVersion()
-    if (!dbSchemaVersion) {
-      await this.setSchemaVersion(currentSchemaVersion)
-    } else if (dbSchemaVersion < currentSchemaVersion) {
-      console.warn('Outdated DB, may need migration')
-    } else if (dbSchemaVersion > currentSchemaVersion) {
-      console.warn('Newer DB found. Client downgraded?')
+    if (this.openedDb || this.openedMetadataDb) {
+      throw new Error('Wallet databases already opened')
+    }
+    try {
+      this.openedDb = level(this.utxoDbLocation)
+      this.openedMetadataDb = level(this.metadataDbLocation)
+      const dbSchemaVersion = await this.getSchemaVersion()
+      if (!dbSchemaVersion) {
+        await this.setSchemaVersion(currentSchemaVersion)
+      } else if (dbSchemaVersion < currentSchemaVersion) {
+        console.warn('Outdated DB, may need migration')
+      } else if (dbSchemaVersion > currentSchemaVersion) {
+        console.warn('Newer DB found. Client downgraded?')
+      }
+    } catch (error) {
+      try {
+        await this.Close()
+      } catch (cleanupError) {
+        const failure: Error & { cause?: unknown; cleanupError?: unknown } =
+          new Error('Unable to open wallet databases')
+        failure.cause = error
+        failure.cleanupError = cleanupError
+        throw failure
+      }
+      throw error
     }
   }
 
   async Close() {
-    this.db.close()
+    await closeDatabases(this.openedDb, this.openedMetadataDb)
+    this.openedDb = undefined
+    this.openedMetadataDb = undefined
+    this.schemaVersion = undefined
   }
 
   private getMetadataDatabase() {
-    return level(this.metadataDbLocation)
+    if (!this.openedMetadataDb) {
+      throw new Error('No metadata db opened')
+    }
+    return this.openedMetadataDb
   }
 
   getById(id: UtxoId): Utxo | undefined {
@@ -115,20 +140,14 @@ export class LevelUtxoStore implements UtxoStore {
         return 0
       }
       throw err
-    } finally {
-      db.close()
     }
   }
 
   private async setSchemaVersion(schemaVersion: number) {
     const db = this.getMetadataDatabase()
-    try {
-      await db.put(metadataKeys.schemaVersion, JSON.stringify(schemaVersion))
-      // Update cache
-      this.schemaVersion = schemaVersion
-    } finally {
-      db.close()
-    }
+    await db.put(metadataKeys.schemaVersion, JSON.stringify(schemaVersion))
+    // Update cache
+    this.schemaVersion = schemaVersion
   }
 
   getUtxoMap(): Map<string, Utxo> {
@@ -158,5 +177,6 @@ export class LevelUtxoStore implements UtxoStore {
     this.deletedUtxos = new Set<UtxoId>()
     await this.db.clear()
     await this.getMetadataDatabase().clear()
+    this.schemaVersion = undefined
   }
 }

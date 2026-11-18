@@ -100,7 +100,15 @@ export class LevelMessageStore implements MessageStore {
   async getMessage(payloadDigest: string): Promise<MessageWrapper | undefined> {
     try {
       const value = await this.db.get(payloadDigest)
-      return JSON.parse(value)
+      const message = JSON.parse(value)
+      if (
+        message === null ||
+        typeof message !== 'object' ||
+        Array.isArray(message)
+      ) {
+        throw new Error('Invalid stored message')
+      }
+      return message
     } catch (err: any) {
       if (err.type === 'NotFoundError') {
         return

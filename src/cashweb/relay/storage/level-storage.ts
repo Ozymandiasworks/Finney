@@ -32,16 +32,32 @@ export class LevelMessageStore implements MessageStore {
     if (this.closing) {
       throw new Error('Relay message store is closing or closed')
     }
-    this.openedDb = level(this.messageDbLocation)
-    this.openedMetadataDb = level(this.metadataDbLocation)
+    if (this.openedDb || this.openedMetadataDb) {
+      throw new Error('Relay databases already opened')
+    }
+    try {
+      this.openedDb = level(this.messageDbLocation)
+      this.openedMetadataDb = level(this.metadataDbLocation)
 
-    const dbSchemaVersion = await this.getSchemaVersion()
-    if (!dbSchemaVersion) {
-      await this.setSchemaVersion(currentSchemaVersion)
-    } else if (dbSchemaVersion < currentSchemaVersion) {
-      console.warn('Outdated DB, may need migration')
-    } else if (dbSchemaVersion > currentSchemaVersion) {
-      console.warn('Newer DB found. Client downgraded?')
+      const dbSchemaVersion = await this.getSchemaVersion()
+      if (!dbSchemaVersion) {
+        await this.setSchemaVersion(currentSchemaVersion)
+      } else if (dbSchemaVersion < currentSchemaVersion) {
+        console.warn('Outdated DB, may need migration')
+      } else if (dbSchemaVersion > currentSchemaVersion) {
+        console.warn('Newer DB found. Client downgraded?')
+      }
+    } catch (error) {
+      try {
+        await this.Close()
+      } catch (cleanupError) {
+        const failure: Error & { cause?: unknown; cleanupError?: unknown } =
+          new Error('Unable to open relay databases')
+        failure.cause = error
+        failure.cleanupError = cleanupError
+        throw failure
+      }
+      throw error
     }
   }
 
@@ -81,10 +97,6 @@ export class LevelMessageStore implements MessageStore {
     return this.openedMetadataDb
   }
 
-  private getMetadataDatabase() {
-    return level(this.messageDbLocation)
-  }
-
   async getMessage(payloadDigest: string): Promise<MessageWrapper | undefined> {
     try {
       const value = await this.db.get(payloadDigest)
@@ -98,7 +110,7 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async deleteMessage(payloadDigest: string): Promise<void> {
-    await this.db.del(payloadDigest)
+    return this.queueWrite(() => this.db.del(payloadDigest))
   }
 
   async saveMessage(messageWrapper: MessageWrapper): Promise<void> {
@@ -185,7 +197,10 @@ export class LevelMessageStore implements MessageStore {
    * This will delete everything in the store! Don't call it by accident!
    */
   async clear() {
-    await this.db.clear()
-    await this.metadataDb.clear()
+    return this.queueWrite(async () => {
+      await this.db.clear()
+      await this.metadataDb.clear()
+      this.schemaVersion = undefined
+    })
   }
 }

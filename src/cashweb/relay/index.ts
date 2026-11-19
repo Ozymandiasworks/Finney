@@ -1534,7 +1534,9 @@ export class RelayClient extends ReadOnlyRelayClient {
       }
     }
     // Sanity check after downloading in case relay server was ultimately out of sync with blockchain somehow.
-    this.wallet?.updateAllOutpoints()
+    void this.wallet?.updateAllOutpoints().catch(() => {
+      console.error('Unable to reconcile wallet outpoints after relay refresh')
+    })
   }
 
   async updateProfile(

@@ -64,6 +64,12 @@ type ReceiptWalletEffects = {
   spentUtxoIds: readonly string[]
 }
 
+type StampRestorationInputs = {
+  wallet: Wallet
+  identityPrivateKey: Wallet['identityPrivKey']
+  chronikClient: Wallet['chronikClient']
+}
+
 function getErrorResponse(err: unknown): HttpResponseLike | undefined {
   if (typeof err !== 'object' || err === null || !('response' in err)) {
     return undefined
@@ -185,6 +191,7 @@ export class RelayClient extends ReadOnlyRelayClient {
   payloadConstructor: PayloadConstructor
   messageConstructor: MessageConstructor
   token?: string
+  private stampRestorationWalletBinding = Symbol()
   private readonly receivingMessages = new Map<
     string,
     Promise<ReceivedMessageWrapper | null>
@@ -227,6 +234,9 @@ export class RelayClient extends ReadOnlyRelayClient {
   }
 
   setWallet(wallet: Wallet) {
+    if (this.wallet !== wallet) {
+      this.stampRestorationWalletBinding = Symbol()
+    }
     this.wallet = wallet
   }
 
@@ -236,10 +246,16 @@ export class RelayClient extends ReadOnlyRelayClient {
    * keys, so callers must derive them again from the payload digest and the
    * recipient identity key.
    */
-  private deriveReceivedStampKeys(digest: string, persistedStamps: Utxo[]) {
-    const wallet = this.wallet
+  private deriveReceivedStampKeys(
+    digest: string,
+    persistedStamps: Utxo[],
+    inputs?: StampRestorationInputs,
+  ) {
+    const wallet = inputs ? inputs.wallet : this.wallet
     assert(wallet, 'Wallet not available while deriving received stamps')
-    const identityPrivateKey = wallet.identityPrivKey
+    const identityPrivateKey = inputs
+      ? inputs.identityPrivateKey
+      : wallet.identityPrivKey
     assert(identityPrivateKey, 'No identity privkey set while deriving stamps')
     assert(/^[0-9a-fA-F]{64}$/.test(digest), 'Invalid payload digest')
 
@@ -306,10 +322,11 @@ export class RelayClient extends ReadOnlyRelayClient {
   private async resolveLiveReceivedStamp(
     persistedStamp: Utxo,
     privKey: PrivateKey,
+    inputs?: StampRestorationInputs,
   ): Promise<Utxo | null> {
-    const wallet = this.wallet
+    const wallet = inputs ? inputs.wallet : this.wallet
     assert(wallet, 'Wallet not available while resolving received stamps')
-    const chronikClient = wallet.chronikClient
+    const chronikClient = inputs ? inputs.chronikClient : wallet.chronikClient
     assert(chronikClient, 'Chronik is unavailable while resolving stamps')
 
     const response = await chronikClient.address(persistedStamp.address).utxos()
@@ -378,16 +395,32 @@ export class RelayClient extends ReadOnlyRelayClient {
   async rehydrateReceivedStampUtxos(targetDigest?: string) {
     const wallet = this.wallet
     assert(wallet, 'Wallet not available while restoring received stamps')
+    const storage = wallet.storage
+    const walletBinding = this.stampRestorationWalletBinding
+    const restorationBinding = wallet.stampRestorationBinding
+    const inputs: StampRestorationInputs = {
+      wallet,
+      identityPrivateKey: wallet.identityPrivKey,
+      chronikClient: wallet.chronikClient,
+    }
+    const hasCurrentIdentity = () =>
+      this.wallet === wallet &&
+      this.stampRestorationWalletBinding === walletBinding &&
+      wallet.storage === storage &&
+      wallet.stampRestorationBinding === restorationBinding &&
+      wallet.identityPrivKey === inputs.identityPrivateKey
+    const hasCurrentClient = () =>
+      hasCurrentIdentity() && wallet.chronikClient === inputs.chronikClient
 
     const frozenIds = new Set<string>()
-    for await (const outpoint of await wallet.storage.frozenUtxosIter()) {
+    for await (const outpoint of await storage.frozenUtxosIter()) {
       frozenIds.add(calcUtxoId(outpoint))
     }
 
     const messageIterator = await this.messageStore.getIterator()
     let restored = 0
 
-    for await (const messageWrapper of messageIterator) {
+    restoreMessages: for await (const messageWrapper of messageIterator) {
       if (!messageWrapper?.message || messageWrapper.message.outbound) {
         continue
       }
@@ -405,16 +438,27 @@ export class RelayClient extends ReadOnlyRelayClient {
         continue
       }
 
+      if (!hasCurrentIdentity()) {
+        break
+      }
       const derived = this.deriveReceivedStampKeys(
         messageWrapper.index,
         persistedStamps,
+        inputs,
       )
       for (const item of derived) {
+        if (!hasCurrentClient()) {
+          break restoreMessages
+        }
         try {
           const live = await this.resolveLiveReceivedStamp(
             item.persistedStamp,
             item.privKey,
+            inputs,
           )
+          if (!hasCurrentClient()) {
+            break restoreMessages
+          }
           if (!live) {
             console.log(
               'Received stamp is no longer unspent',
@@ -436,9 +480,12 @@ export class RelayClient extends ReadOnlyRelayClient {
 
           if (
             frozenIds.has(liveId) ||
-            wallet.storage.getById(liveId) !== undefined
+            storage.getById(liveId) !== undefined
           ) {
             continue
+          }
+          if (!hasCurrentClient()) {
+            break restoreMessages
           }
           wallet.putUtxo(live)
           restored += 1

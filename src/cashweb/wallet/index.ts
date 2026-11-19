@@ -53,6 +53,7 @@ export class Wallet {
   numChangeAddresses: number
   chronikClient: ChronikClient | undefined
   private chronikClientBinding = Symbol()
+  private restorationBinding = Symbol()
   chronikWs: WsEndpoint | undefined
   _xPrivKey: HDPrivateKey | undefined
   _identityPrivKey: PrivateKey | undefined
@@ -86,12 +87,14 @@ export class Wallet {
   }) {
     if (this.chronikClient !== chronikClient) {
       this.chronikClientBinding = Symbol()
+      this.restorationBinding = Symbol()
     }
     this.chronikClient = chronikClient
     this.chronikWs = chronikWs
   }
 
   setXPrivKey(xPrivKey: HDPrivateKey): Promise<void> {
+    this.restorationBinding = Symbol()
     this._xPrivKey = xPrivKey
     // TODO: we're just using the first key in the HD addresses for now
     // so that it'll be compatible (mostly) with other HD wallets.
@@ -138,6 +141,10 @@ export class Wallet {
 
   get identityPrivKey() {
     return this._identityPrivKey
+  }
+
+  get stampRestorationBinding() {
+    return this.restorationBinding
   }
 
   initAddresses() {
@@ -1069,6 +1076,7 @@ export class Wallet {
   // This needs to happen when the seed has potentially changed after
   // the UTXOs have been refreshed.
   clearUtxos() {
+    this.restorationBinding = Symbol()
     this.storage.clear()
   }
 }

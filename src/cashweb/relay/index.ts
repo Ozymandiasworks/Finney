@@ -1424,7 +1424,25 @@ export class RelayClient extends ReadOnlyRelayClient {
       }
     }
 
+    const newUtxos: Utxo[] = []
     for (const { utxo } of validatedUtxos) {
+      const tracked = wallet.storage.getById(calcUtxoId(utxo))
+      if (tracked === undefined) {
+        newUtxos.push(utxo)
+        continue
+      }
+      if (
+        tracked.txId !== utxo.txId ||
+        tracked.outputIndex !== utxo.outputIndex ||
+        tracked.address !== utxo.address ||
+        tracked.satoshis !== utxo.satoshis ||
+        tracked.type !== utxo.type
+      ) {
+        console.error('Conflicting tracked received output')
+        return null
+      }
+    }
+    for (const utxo of newUtxos) {
       wallet.putUtxo(utxo)
     }
     for (const utxoId of spentUtxoIds) {

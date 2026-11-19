@@ -370,6 +370,11 @@ export class RelayClient extends ReadOnlyRelayClient {
     const wallet = this.wallet
     assert(wallet, 'Wallet not available while restoring received stamps')
 
+    const frozenIds = new Set<string>()
+    for await (const outpoint of await wallet.storage.frozenUtxosIter()) {
+      frozenIds.add(calcUtxoId(outpoint))
+    }
+
     const messageIterator = await this.messageStore.getIterator()
     let restored = 0
 
@@ -420,7 +425,10 @@ export class RelayClient extends ReadOnlyRelayClient {
             )
           }
 
-          if (wallet.storage.getById(liveId) !== undefined) {
+          if (
+            frozenIds.has(liveId) ||
+            wallet.storage.getById(liveId) !== undefined
+          ) {
             continue
           }
           wallet.putUtxo(live)

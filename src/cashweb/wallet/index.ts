@@ -63,6 +63,7 @@ export class Wallet {
   txIdHandled: Set<string> = new Set()
   chronikPollingTimer: ReturnType<typeof setInterval> | undefined
   chronikPollingInFlight = false
+  private chronikListenerInit: symbol | undefined
 
   constructor(
     storage: UtxoStore,
@@ -85,9 +86,13 @@ export class Wallet {
     chronikClient: ChronikClient
     chronikWs: WsEndpoint
   }) {
-    if (this.chronikClient !== chronikClient) {
+    const clientChanged = this.chronikClient !== chronikClient
+    if (clientChanged) {
       this.chronikClientBinding = Symbol()
       this.restorationBinding = Symbol()
+    }
+    if (clientChanged || this.chronikWs !== chronikWs) {
+      this.chronikListenerInit = undefined
     }
     this.chronikClient = chronikClient
     this.chronikWs = chronikWs
@@ -114,6 +119,10 @@ export class Wallet {
     if (!this.xPrivKey) {
       return
     }
+    const listenerInit = Symbol()
+    this.chronikListenerInit = listenerInit
+    const chronikClient = this.chronikClient
+    const chronikWs = this.chronikWs
     this.txIdHandled = new Set()
     const t0 = Date.now()
     this.initAddresses()
@@ -122,6 +131,16 @@ export class Wallet {
     const updateUTXOTime = Date.now()
     try {
       await this.startListeners()
+      const timer = this.chronikPollingTimer
+      if (
+        timer !== undefined &&
+        this.chronikListenerInit === listenerInit &&
+        this.chronikClient === chronikClient &&
+        this.chronikWs === chronikWs
+      ) {
+        clearInterval(timer)
+        this.chronikPollingTimer = undefined
+      }
     } catch (err) {
       console.warn(
         'Chronik WebSocket unavailable; using HTTP UTXO polling fallback',

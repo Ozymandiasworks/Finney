@@ -27,6 +27,38 @@ PushErrors, MessagePage and PayloadPage, including existing nested enums.
 The database-opening adapter src/adapters/level-message-store.js is excluded.
 The two storage class modules are the intended entry points.
 
+## TypeScript callers in this checkout
+
+tooling/backend-build/backend-api.d.ts supplies BackendApi, whose five property
+types reference the actual source module namespaces. It adds no runtime loader or
+validation. Match the loaded, verified artifact to this source revision.
+
+~~~typescript
+import type { BackendApi } from './tooling/backend-build/backend-api'
+
+// The existing admitted loader supplies recordedArtifactPath and verifies it.
+const backend = require(recordedArtifactPath) as BackendApi
+~~~
+
+These are source-linked types for this checkout, not a standalone portable
+declaration package. They require the same backend sources and genuine declarations
+as the maintained strict build. No runtime package, GUI/shared configuration or
+crypto implementation is changed by this interface.
+
+tsconfig.backend-api.json extends tsconfig.backend.json, retains its explicit
+backend roots and strict declaration checks, includes the compile-only consumer
+under test/types, and sets noEmit. Using the qualified isolated compiler snapshot:
+
+~~~text
+node node_modules/typescript/lib/tsc.js -p tsconfig.backend-api.json --pretty false --listFiles
+~~~
+
+The Windows TypeScript 5.7.3 consumer check passed once with Node 24.19.0 and the
+genuine Node 24.10.1 declarations: 211 resolved files, empty stderr, no emission.
+It checks constructor/protocol use, exact namespace keys, non-any public constructors
+and expected rejection of invalid members/argument types. Consumer functions are
+never invoked; this is type compatibility evidence, not another runtime result.
+
 ## Build inputs and resolution
 
 Use a fresh isolated build project with the committed tooling/backend-build files,

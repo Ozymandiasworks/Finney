@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.backend.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": [
+    "tooling/backend-build/backend-api.d.ts",
+    "test/types/backend-api-contract.ts"
+  ]
+}

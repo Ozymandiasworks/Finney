@@ -87,7 +87,7 @@ export class Wallet {
     this.chronikWs = chronikWs
   }
 
-  setXPrivKey(xPrivKey: HDPrivateKey) {
+  setXPrivKey(xPrivKey: HDPrivateKey): Promise<void> {
     this._xPrivKey = xPrivKey
     // TODO: we're just using the first key in the HD addresses for now
     // so that it'll be compatible (mostly) with other HD wallets.
@@ -99,7 +99,7 @@ export class Wallet {
       .deriveChild(0)
       .deriveChild(0).privateKey
 
-    this.init()
+    return this.init()
   }
 
   async init() {

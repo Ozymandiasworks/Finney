@@ -1,163 +1,193 @@
-# Backend CommonJS bundle proposal
+# Backend CommonJS library
 
-**Status: PROPOSAL_ONLY.** Baseline: `c06e8de39ef16ed4463951ccc1a1fcf12fb287a6`.
+The backend library build configuration and fixtures are implemented at source commit
+0b9639e8da3f5f40ef44e6953fe2bb16d9f4ac9c. A Windows host build and the three-case
+runtime smoke passed on November 18, 2026 (CST). This is a backend component record;
+GUI, VM and whole-alpha acceptance remain separate.
 
-This adds a small bundling entry, a plain webpack 5 configuration, a pure configuration test and a future controller-invoked smoke fixture. The input is the existing `dist-backend/` emission. No TypeScript rerun, application launch or GUI build is part of this proposal. Task B can be reviewed independently of task A; runtime execution still needs an admitted dependency closure.
+## Public contract
 
-## Library contract
+The output is dist-backend-bundle/finney-backend.cjs, a CommonJS library with five
+module namespaces:
 
-Proposed output: **`dist-backend-bundle/finney-backend.cjs`**. It is one CommonJS library, with exactly these five namespace properties on `module.exports`:
-
-| Property | Actual module under `dist-backend/` | Existing public exports |
+| Property | Original emitted module | Public constructors |
 | --- | --- | --- |
-| `wallet` | `src/cashweb/wallet/index.js` | `Wallet` |
-| `relay` | `src/cashweb/relay/index.js` | `ReadOnlyRelayClient`, `RelayClient`, `default` |
-| `messageStorage` | `src/cashweb/relay/storage/level-storage.js` | `LevelMessageStore` |
-| `walletStorage` | `src/cashweb/wallet/storage/level-storage.js` | `LevelUtxoStore` |
-| `protocol` | `src/cashweb/relay/relay_pb.js` | Generated protocol constructors, including `PayloadEntry` |
+| wallet | src/cashweb/wallet/index.js | Wallet |
+| relay | src/cashweb/relay/index.js | ReadOnlyRelayClient, RelayClient, default |
+| messageStorage | src/cashweb/relay/storage/level-storage.js | LevelMessageStore |
+| walletStorage | src/cashweb/wallet/storage/level-storage.js | LevelUtxoStore |
+| protocol | src/cashweb/relay/relay_pb.js | Existing generated protocol constructors |
 
-The entry directly requires these modules. It preserves namespace objects, module caching and existing export identities; it copies no implementation bodies. `relay.default` is the existing `RelayClient` constructor. There is no wallet default export.
+The entry exposes existing modules without copying implementation bodies or
+constructing application objects. relay.default is RelayClient. Wallet has no
+default export. The protocol namespace retains Header, ProfileEntry, Profile,
+PayloadEntry, Payload, StampOutpoints, Stamp, Message, MessageSet, PushError,
+PushErrors, MessagePage and PayloadPage, including existing nested enums.
 
-The protocol module exports `Header`, `ProfileEntry`, `Profile`, `PayloadEntry`, `Payload`, `StampOutpoints`, `Stamp`, `Message`, `MessageSet`, `PushError`, `PushErrors`, `MessagePage` and `PayloadPage`, with existing nested enums retained. The smoke's first case checks all thirteen constructors without constructing them.
+The database-opening adapter src/adapters/level-message-store.js is excluded.
+The two storage class modules are the intended entry points.
 
-The database-opening adapter `src/adapters/level-message-store.js` is not imported. Its source calls `createStore()` at module evaluation, which opens a database. The storage class modules are the contract entries.
+## Build inputs and resolution
 
-## Bundling behavior
+Use a fresh isolated build project with the committed tooling/backend-build files,
+the qualified saved JavaScript emission at dist-backend, and the exact admitted
+webpack 5.76.0 tool files. The TypeScript compilation procedure and its separate
+compiler/declaration requirements are documented in [backend-build.md](backend-build.md).
+Bundling reuses that emission; it does not run TypeScript or the GUI toolchain.
 
-The configuration uses `target: 'node'`, `output.library.type: 'commonjs2'`, `mode: 'none'`, disabled minification, disabled split/runtime chunks and deterministic module/chunk IDs. It has no loaders and does not resolve TypeScript extensions. It disables Node global emulation, persistent build caching and watch mode.
+The configuration targets Node/CommonJS. It bundles relative/internal imports and
+maps src/* to dist-backend/src. Bare packages, scoped packages, package subpaths and
+Node built-ins remain normal CommonJS externals. The completed build contained 24
+reachable emitted backend modules, one entry and thirteen external requests:
 
-The `src` alias points to `dist-backend/src`. The externals callback checks this internal alias before the bare-package rule. Relative and absolute module requests remain internal. All other bare requests, including Node built-ins, scoped packages and package subpaths, retain their complete specifier as ordinary CommonJS externals. For example, `src/utils/constants` is bundled, while `@scope/package/subpath` remains `require('@scope/package/subpath')`. The package examples in the pure test are classification strings; no such modules are loaded.
+- Runtime packages: atob, axios, bitcore-lib-xec, bluebird, btoa, google-protobuf,
+  isomorphic-ws, level, node-forge and vcf.
+- Node built-ins: assert, events and path.
 
-Text traversal of the supplied compiled files found 24 emitted JS modules reachable from the five roots. All internal references resolved in the packet. The full emission has 31 JS files and 31 maps; the seven unreachable JS files include the forbidden adapter, type/interface-only emissions and registry metadata. This proposal follows the genuine reachable graph rather than adding all emitted files as entries.
+src/utils/constants is internal to the library. The graph contains no adapter,
+renderer, Vue, Quasar or Electron entry. A successful bundle build alone does not
+establish that its external packages can load.
 
-The configuration itself imports only Node built-ins. Loading it to inspect or test does not import webpack, the entry, compiled application modules or runtime packages, and does not create output.
+Keep the tool and runtime staging sets separate. Copy selected, identity-recorded
+package files with their actual nesting; do not merge an old installed tree.
+The runtime fixture used the genuine current local bitcore 8.25.31 source,
+bn.js 4.12.3, node-forge 1.4.0, root ws 8.21.3 and the retained Level/native files.
+Consumer-specific inherits 2.0.1 copies coexist with root inherits 2.0.4.
+The recorded complete data plan has 97 package locations, 96 versions and 141
+required dependency edges. Type-elided Chronik data in that plan is not an
+additional import of this library.
 
-### Fresh output and evidence
+No package installation, lifecycle script, dependency upgrade, fake module,
+NODE_PATH, require hook or source-import rewrite is part of this build.
 
-The build's `beforeRun` hook reserves `dist-backend-bundle` with a nonrecursive `mkdirSync`. An existing directory, file or symbolic link at that path makes the build fail. `output.clean` is false, and watch execution is rejected. A failed build may leave an empty or partial reserved directory; preserve it and choose a new isolated project for a retry.
+## One-shot build and retained output
 
-The fixed filename and deterministic ID options do not prove byte-for-byte reproducibility across tools or environments. The controller must protect the isolated staging/output locations from concurrent changes and record the actual output hashes. No previous evidence is deleted by this proposal.
+Requiring the plain configuration loads only Node built-ins. Its beforeRun hook
+exclusively creates dist-backend-bundle; existing output causes failure. Cleaning,
+watch mode, persistent webpack cache, minification and split/runtime chunks are
+disabled. Preserve failed output and select a fresh project for a distinct attempt.
 
-### Source-map limits
+The reference controller verified Windows Node 24.19.0 at
+F:\Finney\RUNTIMES\Node\24.19.0\node.exe, SHA-256
+3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237.
+A version label alone is insufficient. It used the local webpack Node API rather
+than webpack-cli or an install-on-demand command.
 
-`devtool` is false, so the intended output is one `.cjs` file and **no bundle source map**. The 31 existing maps remain separate input evidence. They refer to original TypeScript or generated JavaScript and have no embedded `sourcesContent`. This configuration does not ingest or chain those maps; original-TypeScript mapping for the bundle has not been implemented or demonstrated.
+From the isolated build project, the build API is:
 
-## Import effects and runtime dependencies
+~~~javascript
+const webpack = require('webpack');
+if (webpack.version !== '5.76.0') throw new Error('Unexpected webpack');
+const compiler = webpack(require('./tooling/backend-build/webpack.config.cjs'));
+compiler.run((error, stats) => {
+  if (error) console.error(error);
+  if (stats) console.log(stats.toString({
+    colors: false, all: false, errors: true, warnings: true,
+    assets: true, modules: true, nestedModules: true,
+  }));
+  if (error || !stats || stats.hasErrors() || stats.hasWarnings()) {
+    process.exitCode = 1;
+  }
+  compiler.close(closeError => {
+    if (closeError) {
+      console.error(closeError);
+      process.exitCode = 1;
+    }
+  });
+});
+~~~
 
-The entry is eager. It defines no application instances and invokes no network, wallet or storage operation. Text inspection found no top-level database opening or network connection in its reachable application modules. Import is still consequential:
+The existing controller must enforce fresh staging, exact inputs, environment
+admission, a 90-second owned build-process limit and five-second output drain.
+Use a fresh task-owned F: TMP/TEMP and child-only NODE_DISABLE_COMPILE_CACHE=1.
+Reject the unexpected Node/native injection settings listed in backend-build.md;
+do not silently clear them. Preserve the raw command, environment, stdout/stderr,
+PID, exit, compiler close, actual module graph, output inventory and hashes.
+The API example itself does not enforce these controls or observe descendants.
 
-- The six reachable generated protobuf modules use their existing global bootstrap and register global `proto` symbols through `google-protobuf`.
-- Constants allocate ordinary data, including a `Buffer`. URL constants are data, not connection initialization.
-- Both storage classes import `level` at module scope. Their calls to open databases remain inside `Open()`.
-- The genuine local bitcore source performs its version guard, sets `global._bitcoreXec`, registers networks, initializes its elliptic-curve context and extends existing BN/Point behavior during import. Its guards and implementation remain unchanged.
-- Other external package bodies are absent from this packet. Their import-time native loading, file access, environment probes, timers and network-related behavior cannot be established from metadata.
+The reference build produced exactly one file: finney-backend.cjs, 389852 bytes,
+SHA-256 da50f320fc3ef69e2c1fe73ab1c7a327776048a39f6f5103672b39c9892796ad.
+Its process exited naturally 0 in about one second, with no webpack errors or
+warnings. All 2543 staged build inputs remained unchanged.
 
-The ten direct package externals in the reachable emitted graph are `atob`, `axios`, `bitcore-lib-xec`, `bluebird`, `btoa`, `google-protobuf`, `isomorphic-ws`, `level`, `node-forge` and `vcf`. Direct Node built-ins are `assert`, `events` and `path`. This list is **not the complete runtime closure**.
+devtool is false: no bundle source map is emitted. Earlier maps remain separate
+input evidence and are not chained to original TypeScript by this configuration.
+Deterministic IDs and a fixed filename are not a repeat-build reproducibility proof.
 
-Builder must stage and qualify the genuine current transitive closure through normal Node module resolution. In particular:
+## Real runtime smoke
 
-- Use the current `local_modules/bitcore-lib-xec` source and its real dependencies, preserving all guards. An obsolete installed copy does not meet the contract.
-- The admitted `bn.js 4.12.3` and `node-forge 1.4.0` archives were admitted as data, with no runtime qualification.
-- `isomorphic-ws` needs its Node `ws` peer. The root requests `ws ^8.21.3`; a nested historical `ws 8.3.0` metadata file does not supply that runtime.
-- `level` brings native `leveldown`/binding-loader considerations. Windows/native compatibility remains unverified.
-- The admitted webpack 5 tool closure is also required for building. A bundle can be produced with external requests even when the runtime closure is unusable; build success cannot qualify it.
-
-Keep genuine runtime packages external. Do not copy an old `node_modules` tree, substitute fake modules, use `NODE_PATH`, install a require hook, use `Module._compile`, bypass guards or change the production package/lock/configuration files.
-
-## Configuration test and bounded future smoke
-
-`scripts/test-backend-bundle-config.cjs` loads the actual exported configuration using Node built-ins only. It checks the output/alias settings and calls the actual externals function for 36 requests covering aliases, relative paths, POSIX/Windows absolute paths, built-ins, scoped packages, subpaths and similarly named non-alias packages.
-
-The future smoke takes exactly four ordered arguments:
+The unmodified scripts/test-backend-bundle-smoke.cjs takes exactly these ordered
+arguments:
 
 ~~~text
---bundle <absolute bundle file path> --sha256 <64 hexadecimal digits>
+node scripts/test-backend-bundle-smoke.cjs --bundle <absolute recorded artifact> --sha256 <recorded 64-hex digest>
 ~~~
 
-It refuses unexpected flags, extra/missing/reordered arguments, malformed hashes, embedded NULs and nonabsolute paths, including Windows drive/root-relative paths. It requires a nonempty regular file, computes its SHA-256 and compares it with the supplied expected digest before ordinary `require(bundlePath)`.
+Use the recorded build digest for the staged artifact; do not refresh the expected
+digest from a replacement at launch. Sequential regular-file/hash checks are not
+atomic authentication or path-race protection, and the bundle digest does not
+cover external packages. The controller must preserve genuine dependency identities
+and a protected staging location.
 
-These are sequential file/hash checks, **not atomic path/TOCTOU protection or a security-authentication guarantee**. The bundle hash does not cover external packages. The existing controller owns protected staging, dependency identity, timeout, isolation, capture and termination.
+The fixture has exactly three cases:
 
-There are exactly three cases:
-
-| Case | Exact bounded work |
+| Case | Work |
 | --- | --- |
-| `namespace-exports` | Load the real artifact and inspect the five namespaces, existing public constructors and schema methods. |
-| `payload-ascii` | `PayloadEntry` kind `text`, body `Finney`; exact wire hex `0a04746578741a0646696e6e6579`. |
-| `payload-utf8-zero` | Kind `text/π`, body `A<NUL>café 雪`; exact wire hex `0a07746578742fcf801a0b4100636166c3a920e99baa`. |
+| namespace-exports | Load the real library and inspect the five namespaces, existing public constructors and protocol methods. |
+| payload-ascii | PayloadEntry kind text and body Finney, exact wire hex 0a04746578741a0646696e6e6579. |
+| payload-utf8-zero | Kind text/π and body A<NUL>café 雪, exact wire hex 0a07746578742fcf801a0b4100636166c3a920e99baa. |
 
-The schema defines string kind as field 1 and bytes body as field 3: `setKind/getKind`, `setBody/getBody_asU8`, `serializeBinary` and static `deserializeBinary`. Each vector checks the exact serialized bytes, decoded kind/body, empty headers and reserialized bytes. Kind and body are each bounded to 32 bytes; these bodies are six and eleven bytes.
+The generated schema encodes kind as field 1 and body as field 3. Both vectors
+check exact serialized bytes, decoded kind/body, empty headers and reserialization.
+Only protocol entries are constructed. The fixture does not initialize Wallet,
+RelayClient or stores, open databases/profiles, create keys, sign, broadcast,
+start connections or create child processes.
 
-Only `PayloadEntry` is instantiated. The fixture does not create wallets, clients or stores, open profiles/databases, generate keys, sign/broadcast, initiate connections, spawn children or run storage regressions. It adds no timeout helper or global cleanup.
+The reference Windows invocation passed all three cases and exited naturally 0 in
+about 0.695 seconds, within its 15-second owned-process limit and five-second capture
+drain. Output capture completed and stderr was empty. All 2524 staged runtime files
+(including the library, fixture and source metadata) remained unchanged; no extra
+project file or final temporary file was observed. No unchanged storage or
+configuration suite was replayed for this smoke.
 
-The fixture emits one concise JSON result identified by `fixture: "backend-bundle-smoke"`. A successful result names all three PASS cases and the checked bundle hash; failure includes the phase/error and sets a nonzero exit code. Import output is left intact. A hang, abrupt exit or missing result is for the existing controller to detect; the fixture cannot certify isolation by itself.
+The controller must require the matching backend-bundle-smoke JSON with PASS,
+all three named PASS cases, the captured bundle digest, normal exit 0 and complete
+capture. A PASS line alone cannot establish termination or isolation.
 
-## Builder prerequisites
+## Import effects and native data
 
-OM reviews this proposal before Builder applies the five new files to a fresh isolated checkout at the baseline. Preserve all existing source and settings. Place the admitted, previously emitted JS/maps in the existing `dist-backend/` layout without recompiling or overwriting earlier evidence.
+Import evaluates external code. Generated protobuf registers global symbols;
+bitcore retains its duplicate-instance guard, global version marker, network
+tables and curve/BN setup. Forge initializes APIs and a PRNG context. The entry
+does not disable these behaviors.
 
-The controller must retain the existing environment admission rules and acceptance boundaries in `docs/backend-build.md` and `HANDOFF_CONTEXT.txt`. Unexpected environment settings are rejected under those rules; this proposal grants no environment or guard exception. Use admitted tool/dependency identities, a fresh task-owned workspace and the existing bounded-process/capture/isolation controls. It introduces no controller wrapper.
+Actual ws 8.21.3 metadata declares bufferutil and utf-8-validate optional. Neither
+is installed in the recorded runtime. Its unchanged bufferutil try-require
+fallback remains, and UTF-8 validation selects Node's buffer.isUtf8 when available.
+No WS_NO override was set. These are package behaviors, not new guard exceptions.
 
-## Exact proposed Windows commands
+level imports leveldown and its ordinary node-gyp-build binding loader. The retained
+Windows x64 candidate is 506368 bytes, SHA-256
+de3ebd6867629d847da8e004e21e5eea5a54f792eb3cf4e8d99a06757a2a138d.
+Its presence and this import result do not replace separately qualified database
+operation/recovery evidence.
 
-Run these only through the existing Builder controller in a **new authorized Windows window**, from the fresh isolated project root. Each Node invocation is a separate controlled process; stop on any nonzero exit, warning requiring review, capture failure or timeout. These command lines do not implement a deadline, isolation, environment admission or process supervision.
+## Evidence and limits
 
-Use the already verified Windows Node executable from the baseline build record:
+Local records are retained under:
+F:\Finney\WORK\20261111_TWO_PROCESS_670970da\HANDOFFS\BUILDER\BACKEND_WEBPACK_LIBRARY_BUILD_20261118_V1
+and
+F:\Finney\WORK\20261111_TWO_PROCESS_670970da\HANDOFFS\OM\BACKEND_RUNTIME_COMPLETION_AND_SMOKE_20261118_V1.
 
-~~~powershell
-$NodeExe = (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
-if ((Get-FileHash -LiteralPath $NodeExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237') {
-    throw 'Node executable does not match the baseline Windows build record.'
-}
-& $NodeExe --version
-~~~
+The configuration test also passed 36 cases once on Windows before the source
+commit. Earlier Chat Linux syntax/configuration results remain preparation
+evidence. This Windows build used a selected existing local tool snapshot;
+source-lock versions and file hashes matched, but original registry provenance
+of that tool snapshot was not independently re-established.
 
-Expected version for that identity: Node 24.19.0. This identifies the prior static-build executable; it does not qualify backend runtime behavior.
-
-The following are the exact proposed syntax/configuration commands. Invoke them individually under the controller, checking each exit status:
-
-~~~powershell
-& $NodeExe --check .\tooling\backend-build\entry.cjs
-& $NodeExe --check .\tooling\backend-build\webpack.config.cjs
-& $NodeExe --check .\scripts\test-backend-bundle-config.cjs
-& $NodeExe --check .\scripts\test-backend-bundle-smoke.cjs
-& $NodeExe .\scripts\test-backend-bundle-config.cjs
-~~~
-
-The packet declares webpack and locks 5.76.0, but does not declare or lock webpack-cli. After the genuine webpack 5.76.0 tool closure has been admitted and staged, use its Node API directly. This does not invoke an installer or CLI bootstrap:
-
-~~~powershell
-& $NodeExe -e "const webpack = require('webpack'); if (webpack.version !== '5.76.0') throw new Error('Expected admitted webpack 5.76.0'); const compiler = webpack(require('./tooling/backend-build/webpack.config.cjs')); compiler.run((error, stats) => { if (error) console.error(error); if (stats) console.log(stats.toString({ colors: false, all: false, errors: true, warnings: true, assets: true, modules: true, nestedModules: true })); if (error || !stats || stats.hasErrors() || stats.hasWarnings()) process.exitCode = 1; compiler.close((closeError) => { if (closeError) { console.error(closeError); process.exitCode = 1; } }); });"
-~~~
-
-Retain stdout, stderr, exit status and the output inventory. Require exactly the expected library asset, no external src/* request, and no adapter/GUI module in the recorded module graph. Preserve any failed output directory; use a fresh isolated project for another attempt.
-
-After a successful, reviewed build, record the artifact hash as the expected identity for subsequent staging:
-
-~~~powershell
-$BundlePath = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath 'dist-backend-bundle\finney-backend.cjs'))
-$ExpectedBundleSha256 = (Get-FileHash -LiteralPath $BundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
-$ExpectedBundleSha256
-~~~
-
-The controller must preserve this value in its build record and compare the staged file to it. Do not refresh the expected value from a replacement file at smoke launch. If the artifact moves, use its new absolute path while retaining the recorded digest.
-
-Only after runtime closure admission and a separately authorized controller invocation:
-
-~~~powershell
-& $NodeExe .\scripts\test-backend-bundle-smoke.cjs --bundle $BundlePath --sha256 $ExpectedBundleSha256
-~~~
-
-The controller supplies concrete path/hash arguments from its record if it does not retain these PowerShell variables. It must require the fixture JSON with status "PASS" and all three named cases, plus normal process exit 0 within its existing bound and successful capture/isolation observations. A PASS line alone does not establish clean termination or isolation.
-
-## Evidence and acceptance limits
-
-The Chat preparation ran on **Linux 6.18.57 x86_64, Node v24.22.3**. All four new CJS files passed `node --check`. The pure configuration test ran **once** and returned:
-
-~~~json
-{"fixture":"backend-bundle-config","status":"PASS","classificationCases":36}
-~~~
-
-Input bytes were checked against the supplied manifests. No original source file was edited. The Windows webpack build, actual bundle creation/loading, runtime smoke, runtime dependency imports and Windows/native/isolation validation are **UNEXECUTED**. No package was installed and no existing storage regression or static application build was rerun.
-
-The source basis is the supplied `PROPOSED_INTERFACE.json`, `tsconfig.backend.json`, `docs/backend-build.md`, `package.json`, `yarn.lock`, saved `compiled-backend/` files, generated relay schema and current local bitcore source. The proposed entry/configuration and checks are additions only. Local syntax/configuration results do not establish full Finney, VM, cryptographic, network, custody or alpha acceptance.
+The controller observed its retained process handles, capture and task files.
+It did not independently observe all system/transient IO, network effects or
+unseen descendants. These results qualify the host library's import/export
+surface and two deterministic protocol round trips. Wallet startup, persistence
+and recovery, crypto/key custody/signing, networking, GUI/VM operation and whole
+Finney/private-alpha independent acceptance remain outside this result.

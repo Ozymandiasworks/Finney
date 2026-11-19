@@ -15,11 +15,31 @@ const result = {
 let phase = 'arguments';
 let primaryError;
 
-function errorRecord(error) {
-  return {
+function errorRecord(error, seen = new Set(), depth = 0) {
+  const record = {
     name: error instanceof Error ? error.name : typeof error,
     message: error instanceof Error ? error.message : String(error),
   };
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) {
+    return record;
+  }
+  if (seen.has(error)) return { ...record, circular: true };
+  if (depth >= 4) return { ...record, detailsTruncated: true };
+  const nextSeen = new Set(seen);
+  nextSeen.add(error);
+  for (const key of ['cause', 'cleanupError', 'operationError',
+    'outpointsCloseError', 'metadataCloseError']) {
+    const descriptor = Object.getOwnPropertyDescriptor(error, key);
+    if (descriptor && Object.hasOwn(descriptor, 'value') && descriptor.value !== undefined) {
+      record[key] = errorRecord(descriptor.value, nextSeen, depth + 1);
+    }
+  }
+  for (const key of ['operation', 'outpointsClosed', 'metadataClosed']) {
+    const descriptor = Object.getOwnPropertyDescriptor(error, key);
+    if (descriptor && (typeof descriptor.value === 'string' ||
+      typeof descriptor.value === 'boolean')) record[key] = descriptor.value;
+  }
+  return record;
 }
 
 function observe(promise) {
@@ -206,6 +226,9 @@ async function main() {
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 
+module.exports = { errorRecord };
+
+if (require.main === module) {
 main().catch(error => {
   process.stderr.write(JSON.stringify({
     fixture: 'backend-lifecycle', status: 'FAIL',
@@ -213,3 +236,4 @@ main().catch(error => {
   }) + '\n');
   process.exitCode = 1;
 });
+}

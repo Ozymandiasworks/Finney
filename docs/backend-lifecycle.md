@@ -83,3 +83,27 @@ actions and local state checks, not independent system-wide IO/network observati
 No setXPrivKey, init, listener/Chronik polling, key/profile, payment/stamp/signing,
 send/receive, broadcast, GUI/VM or Finney application invocation occurred.
 It is not custody, crash recovery, whole-app or independent alpha acceptance.
+
+## Diagnostic error-detail correction
+
+A subsequent diagnostic-only correction exports the actual error formatter behind
+a require.main entry guard. Known source-provided cause, cleanupError,
+operationError and per-database close errors are retained, together with operation
+and close-state fields. Cycles and a four-level detail limit are explicit.
+Only the known own data fields are followed; this is not a generic error serializer
+and cannot recover details that a production helper did not expose.
+
+scripts/test-backend-lifecycle-errors.cjs imports that formatter directly, without
+running the fixture main or importing the backend/Level/Signal packages. One Windows
+Node24.19.0 invocation passed four pure groups: simple/primitive errors, combined
+open/cleanup causes, wallet operation/close details, and cycle/depth bounds.
+The owned process exited naturally0 in0.2499665seconds with complete capture and
+empty stderr.
+
+The three native cases above were executed against the exact dc9ab29d version,
+preserved in Task157/source-delta. Their main case body is byte-identical after
+this error-reporting/entry-guard correction. The changed whole-file bytes were
+not given a second native run; the four formatter groups are separate unit evidence,
+not another native or recovery acceptance result. Task158 retains exact source,
+process and comparison records under:
+F:/Finney/WORK/20261111_TWO_PROCESS_670970da/HANDOFFS/OM/LIFECYCLE_DIAGNOSTIC_ERROR_DETAILS_20261119_V1.

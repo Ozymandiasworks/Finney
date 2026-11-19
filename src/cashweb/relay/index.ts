@@ -420,6 +420,9 @@ export class RelayClient extends ReadOnlyRelayClient {
             )
           }
 
+          if (wallet.storage.getById(liveId) !== undefined) {
+            continue
+          }
           wallet.putUtxo(live)
           restored += 1
         } catch (err) {

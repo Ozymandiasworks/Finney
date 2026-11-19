@@ -94,6 +94,29 @@ NODE_PATH, require hook or source-import rewrite is part of this build.
 
 ## One-shot build and retained output
 
+The maintained command is scripts/build-backend-bundle.cjs. From the admitted
+fresh project, using the verified Node executable above:
+
+~~~text
+node scripts/build-backend-bundle.cjs
+~~~
+
+It accepts no arguments and requires the admitted webpack 5.76.0 snapshot.
+It uses this unchanged configuration, runs the compiler once and awaits compiler
+closure. Run and close failures are both retained in its JSON failure result.
+A successful result reports the regular artifact's byte count and SHA-256,
+warnings and compiler closure. The invoking controller still owns environment
+admission, the process deadline and capture; this is a build command, not a
+process-control wrapper or an installer.
+
+The command's first Windows invocation exited naturally 0 in about 0.996 seconds,
+with no warnings, complete capture and empty stderr. Its 389852-byte output
+matched the already runtime-qualified bundle byte for byte at SHA-256
+da50f320fc3ef69e2c1fe73ab1c7a327776048a39f6f5103672b39c9892796ad.
+This exercises the new command in a second fresh isolated project; it does not
+rerun or expand the earlier runtime acceptance. Error and refusal branches of
+this new command were reviewed as source, not separately executed.
+
 Requiring the plain configuration loads only Node built-ins. Its beforeRun hook
 exclusively creates dist-backend-bundle; existing output causes failure. Cleaning,
 watch mode, persistent webpack cache, minification and split/runtime chunks are

@@ -59,6 +59,11 @@ type HttpResponseLike = {
   data?: unknown
 }
 
+type ReceiptWalletEffects = {
+  incoming: readonly { utxo: Utxo; confirmed: boolean }[]
+  spentUtxoIds: readonly string[]
+}
+
 function getErrorResponse(err: unknown): HttpResponseLike | undefined {
   if (typeof err !== 'object' || err === null || !('response' in err)) {
     return undefined
@@ -1311,7 +1316,7 @@ export class RelayClient extends ReadOnlyRelayClient {
 
     // Add UTXO
     const stampOutpoints = parsedMessage.stamp.getStampOutpointsList()
-    const outpoints = []
+    const outpoints: Utxo[] = []
 
     const walletUtxos: Utxo[] = []
     const spentUtxoIds: string[] = []
@@ -1424,8 +1429,73 @@ export class RelayClient extends ReadOnlyRelayClient {
       }
     }
 
+    const finalizeMessage = (): ReceivedMessageWrapper => {
+      const valuedUtxos = outbound
+        ? outpoints
+        : validatedUtxos.map(({ utxo }) => utxo)
+      const stampValue = valuedUtxos
+        .filter(utxo => utxo.type === 'stamp')
+        .reduce((total, utxo) => total + utxo.satoshis, 0)
+      const stealthValue = valuedUtxos
+        .filter(utxo => utxo.type === 'stealth')
+        .reduce((total, utxo) => total + utxo.satoshis, 0)
+      const newMsg: ReceivedMessage = {
+        outbound,
+        status:
+          outbound ||
+          (validatedUtxos.length > 0 &&
+            validatedUtxos.every(({ confirmed }) => confirmed))
+            ? 'confirmed'
+            : 'pending',
+        items,
+        serverTime,
+        receivedTime,
+        outpoints,
+        senderAddress,
+        destinationAddress,
+      }
+
+      const copartyPubKey = outbound
+        ? parsedMessage.destinationPublicKey
+        : parsedMessage.sourcePublicKey
+      const copartyAddress = copartyPubKey
+        .toAddress(this.displayNetwork)
+        .toCashAddress() // TODO: Make generic
+      const payloadDigestHex = payloadDigest.toString('hex')
+      const finalizedMessage = {
+        outbound,
+        senderAddress,
+        copartyAddress,
+        copartyPubKey,
+        index: payloadDigestHex,
+        stampValue,
+        message: Object.freeze({
+          ...newMsg,
+          totalValue: stampValue + stealthValue,
+        }),
+      }
+      return finalizedMessage
+    }
+
+    const effects: ReceiptWalletEffects = {
+      incoming: validatedUtxos,
+      spentUtxoIds,
+    }
+    if (!this.putReceivedOutputs(wallet, effects.incoming)) {
+      return null
+    }
+    for (const utxoId of effects.spentUtxoIds) {
+      await wallet.deleteUtxo(utxoId)
+    }
+    return finalizeMessage()
+  }
+
+  private putReceivedOutputs(
+    wallet: Wallet,
+    incoming: ReceiptWalletEffects['incoming'],
+  ): boolean {
     const newUtxos: Utxo[] = []
-    for (const { utxo } of validatedUtxos) {
+    for (const { utxo } of incoming) {
       const tracked = wallet.storage.getById(calcUtxoId(utxo))
       if (tracked === undefined) {
         newUtxos.push(utxo)
@@ -1439,61 +1509,13 @@ export class RelayClient extends ReadOnlyRelayClient {
         tracked.type !== utxo.type
       ) {
         console.error('Conflicting tracked received output')
-        return null
+        return false
       }
     }
     for (const utxo of newUtxos) {
       wallet.putUtxo(utxo)
     }
-    for (const utxoId of spentUtxoIds) {
-      await wallet.deleteUtxo(utxoId)
-    }
-
-    const valuedUtxos = outbound
-      ? outpoints
-      : validatedUtxos.map(({ utxo }) => utxo)
-    const stampValue = valuedUtxos
-      .filter(utxo => utxo.type === 'stamp')
-      .reduce((total, utxo) => total + utxo.satoshis, 0)
-    const stealthValue = valuedUtxos
-      .filter(utxo => utxo.type === 'stealth')
-      .reduce((total, utxo) => total + utxo.satoshis, 0)
-    const newMsg: ReceivedMessage = {
-      outbound,
-      status:
-        outbound ||
-        (validatedUtxos.length > 0 &&
-          validatedUtxos.every(({ confirmed }) => confirmed))
-          ? 'confirmed'
-          : 'pending',
-      items,
-      serverTime,
-      receivedTime,
-      outpoints,
-      senderAddress,
-      destinationAddress,
-    }
-
-    const copartyPubKey = outbound
-      ? parsedMessage.destinationPublicKey
-      : parsedMessage.sourcePublicKey
-    const copartyAddress = copartyPubKey
-      .toAddress(this.displayNetwork)
-      .toCashAddress() // TODO: Make generic
-    const payloadDigestHex = payloadDigest.toString('hex')
-    const finalizedMessage = {
-      outbound,
-      senderAddress,
-      copartyAddress,
-      copartyPubKey,
-      index: payloadDigestHex,
-      stampValue,
-      message: Object.freeze({
-        ...newMsg,
-        totalValue: stampValue + stealthValue,
-      }),
-    }
-    return finalizedMessage
+    return true
   }
 
   async refresh() {

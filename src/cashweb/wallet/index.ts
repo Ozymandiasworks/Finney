@@ -360,25 +360,57 @@ export class Wallet {
   }
 
   async updateAllOutpoints() {
-    // Check HD Wallet
-    const utxos = [...this.storage.getUtxoMap().values()]
-    await this.fixUtxos(utxos)
+    const storage = this.storage
+    const candidates = [...storage.getUtxoMap().values()]
+      .filter(utxo => !utxo.frozen)
+      .map(utxo => ({ utxo, id: calcUtxoId(utxo), address: utxo.address }))
+    const utxoIds = candidates.map(({ id }) => id)
+    console.log(`Checking UTXOs ${utxoIds}`)
+    try {
+      const currentByAddress = await this.readLiveOutpointIds(
+        candidates.map(({ address }) => address),
+      )
+      for (const { utxo, id, address } of candidates) {
+        if (currentByAddress.get(address)?.has(id)) {
+          continue
+        }
+        const current = storage.getById(id)
+        if (
+          this.storage !== storage ||
+          current !== utxo ||
+          current.frozen ||
+          current.address !== address ||
+          calcUtxoId(current) !== id
+        ) {
+          continue
+        }
+        storage.deleteById(id)
+        console.log('Removed stale local UTXO', id)
+      }
+    } catch (err) {
+      console.error('error fixing UTXOs', err, utxoIds)
+      throw err
+    }
+  }
+
+  private async readLiveOutpointIds(addresses: string[]) {
+    const chronikClient = this.chronikClient
+    assert(chronikClient, 'missing client in checkAndFixUtxos')
+    // Validate all address responses before mutating the wallet.
+    const currentByAddress = new Map<string, Set<string>>()
+    for (const address of new Set(addresses)) {
+      const response = await chronikClient.address(address).utxos()
+      currentByAddress.set(address, new Set(parseLiveUtxoIds(response)))
+    }
+    return currentByAddress
   }
 
   async checkAndFixUtxos(utxos: Utxo[], unfreeze = false): Promise<boolean[]> {
     const utxoIds = utxos.map(calcUtxoId)
     console.log(`Checking UTXOs ${utxoIds}`)
-    const chronikClient = this.chronikClient
-    assert(chronikClient, 'missing client in checkAndFixUtxos')
-    // validateUtxos was removed from modern Chronik. Revalidate each stored
-    // outpoint against the current UTXO set for its eCash address instead.
-    // A failed Chronik request throws before anything is deleted, so a network
-    // outage cannot make Finney discard wallet state.
-    const currentByAddress = new Map<string, Set<string>>()
-    for (const address of [...new Set(utxos.map(utxo => utxo.address))]) {
-      const response = await chronikClient.address(address).utxos()
-      currentByAddress.set(address, new Set(parseLiveUtxoIds(response)))
-    }
+    const currentByAddress = await this.readLiveOutpointIds(
+      utxos.map(utxo => utxo.address),
+    )
 
     return utxos.map((utxo, idx) => {
       const utxoId = utxoIds[idx]

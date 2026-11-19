@@ -52,6 +52,7 @@ export class Wallet {
   numAddresses: number
   numChangeAddresses: number
   chronikClient: ChronikClient | undefined
+  private chronikClientBinding = Symbol()
   chronikWs: WsEndpoint | undefined
   _xPrivKey: HDPrivateKey | undefined
   _identityPrivKey: PrivateKey | undefined
@@ -83,6 +84,9 @@ export class Wallet {
     chronikClient: ChronikClient
     chronikWs: WsEndpoint
   }) {
+    if (this.chronikClient !== chronikClient) {
+      this.chronikClientBinding = Symbol()
+    }
     this.chronikClient = chronikClient
     this.chronikWs = chronikWs
   }
@@ -367,8 +371,11 @@ export class Wallet {
     const utxoIds = candidates.map(({ id }) => id)
     console.log(`Checking UTXOs ${utxoIds}`)
     try {
+      const chronikClient = this.chronikClient
+      const chronikClientBinding = this.chronikClientBinding
       const currentByAddress = await this.readLiveOutpointIds(
         candidates.map(({ address }) => address),
+        chronikClient,
       )
       for (const { utxo, id, address } of candidates) {
         if (currentByAddress.get(address)?.has(id)) {
@@ -380,7 +387,9 @@ export class Wallet {
           current !== utxo ||
           current.frozen ||
           current.address !== address ||
-          calcUtxoId(current) !== id
+          calcUtxoId(current) !== id ||
+          this.chronikClient !== chronikClient ||
+          this.chronikClientBinding !== chronikClientBinding
         ) {
           continue
         }
@@ -393,8 +402,10 @@ export class Wallet {
     }
   }
 
-  private async readLiveOutpointIds(addresses: string[]) {
-    const chronikClient = this.chronikClient
+  private async readLiveOutpointIds(
+    addresses: string[],
+    chronikClient: ChronikClient | undefined,
+  ) {
     assert(chronikClient, 'missing client in checkAndFixUtxos')
     // Validate all address responses before mutating the wallet.
     const currentByAddress = new Map<string, Set<string>>()
@@ -410,6 +421,7 @@ export class Wallet {
     console.log(`Checking UTXOs ${utxoIds}`)
     const currentByAddress = await this.readLiveOutpointIds(
       utxos.map(utxo => utxo.address),
+      this.chronikClient,
     )
 
     return utxos.map((utxo, idx) => {

@@ -18,7 +18,7 @@ import { MessageConstructor } from './constructors'
 import { arrayBufferToBase64 } from './images'
 
 import { PayloadConstructor } from './crypto'
-import { messageMixin } from './extension'
+import { messageMixin, type ParsedMessage } from './extension'
 import { calcUtxoId } from '../wallet/helpers'
 import assert from 'assert'
 import { Payment } from '../bip70/paymentrequest_pb'
@@ -180,6 +180,10 @@ export class RelayClient extends ReadOnlyRelayClient {
   payloadConstructor: PayloadConstructor
   messageConstructor: MessageConstructor
   token?: string
+  private readonly receivingMessages = new Map<
+    string,
+    Promise<ReceivedMessageWrapper | null>
+  >()
 
   constructor(
     url: string,
@@ -467,13 +471,12 @@ export class RelayClient extends ReadOnlyRelayClient {
     socket.onmessage = event => {
       const buffer = event.data as ArrayBuffer
       const message = Message.deserializeBinary(new Uint8Array(buffer))
-      this.receiveMessage(message)
-        .then(async finalizedMessage => {
+      this.receiveAndSaveMessage(message)
+        .then(finalizedMessage => {
           if (!finalizedMessage) {
             // We didn't get a valid message, or we already processed it before
             return
           }
-          await this.messageStore.saveMessage(finalizedMessage)
           this.events.emit('receivedMessages', [finalizedMessage])
         })
         .catch(err => console.error(err))
@@ -1172,13 +1175,48 @@ export class RelayClient extends ReadOnlyRelayClient {
     }
   }
 
+  private async receiveAndSaveMessage(rawMessage: Message) {
+    const receivedTime = Date.now()
+    const parsedMessage = messageMixin(this.displayNetwork, rawMessage).parse()
+    const digest = Buffer.from(parsedMessage.payloadDigest).toString('hex')
+    let receiving = this.receivingMessages.get(digest)
+    while (receiving) {
+      if (await receiving) {
+        return null
+      }
+      receiving = this.receivingMessages.get(digest)
+    }
+
+    const operation = Promise.resolve().then(async () => {
+      const finalizedMessage = await this.receiveParsedMessage(
+        parsedMessage,
+        receivedTime,
+      )
+      if (finalizedMessage) {
+        await this.messageStore.saveMessage(finalizedMessage)
+      }
+      return finalizedMessage
+    })
+    this.receivingMessages.set(digest, operation)
+    try {
+      return await operation
+    } finally {
+      this.receivingMessages.delete(digest)
+    }
+  }
+
   async receiveMessage(
     rawMessage: Message,
     receivedTime = Date.now(),
   ): Promise<ReceivedMessageWrapper | null> {
-    // Parse message
-    const message = messageMixin(this.displayNetwork, rawMessage)
-    const preParsedMessage = message.parse()
+    const parsedMessage = messageMixin(this.displayNetwork, rawMessage).parse()
+    return this.receiveParsedMessage(parsedMessage, receivedTime)
+  }
+
+  private async receiveParsedMessage(
+    preParsedMessage: ParsedMessage,
+    receivedTime: number,
+  ): Promise<ReceivedMessageWrapper | null> {
     const senderAddress = preParsedMessage.sourcePublicKey
       .toAddress(this.displayNetwork)
       .toCashAddress() // TODO: Make generic
@@ -1452,22 +1490,30 @@ export class RelayClient extends ReadOnlyRelayClient {
     assert(messagePage, 'no messagePage available?')
     const messageList = messagePage.getMessagesList()
     console.log('processing messages')
+    const finalizedMessages: ReceivedMessageWrapper[] = []
+    let batchFailed = false
     try {
-      const finalizedMessages = await pAll(
-        messageList,
-        async arg => {
-          const message = await this.receiveMessage(arg)
-          if (!message) {
-            return
+      await pAll(
+        messageList.map((message, index) => ({ message, index })),
+        async ({ message, index }) => {
+          const finalized = await this.receiveAndSaveMessage(message)
+          if (finalized) {
+            finalizedMessages[index] = finalized
           }
-          await this.messageStore.saveMessage(message)
-          return message
         },
         20,
       )
-      this.events.emit('receivedMessages', finalizedMessages.filter(Boolean))
     } catch (err) {
+      batchFailed = true
       console.error('Unable to deserialize message:', getErrorMessage(err))
+    }
+    const savedMessages = finalizedMessages.filter(Boolean)
+    if (!batchFailed || savedMessages.length > 0) {
+      try {
+        this.events.emit('receivedMessages', savedMessages)
+      } catch (err) {
+        console.error('Unable to deserialize message:', getErrorMessage(err))
+      }
     }
     // Sanity check after downloading in case relay server was ultimately out of sync with blockchain somehow.
     this.wallet?.updateAllOutpoints()

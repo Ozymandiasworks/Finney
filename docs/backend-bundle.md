@@ -204,6 +204,34 @@ de3ebd6867629d847da8e004e21e5eea5a54f792eb3cf4e8d99a06757a2a138d.
 Its presence and this import result do not replace separately qualified database
 operation/recovery evidence.
 
+## Focused offline crypto API compatibility
+
+scripts/test-backend-crypto-compat.cjs accepts the same ordered --bundle and
+--sha256 arguments as the import smoke. It uses the real library plus ordinary
+artifact-relative CommonJS dependency resolution. It adapts the existing
+test-xec-signing.js and test-core-crypto.js oracles to the actual bundle without
+transpiling source methods, substituting modules or resetting the bitcore guard.
+
+One Windows Node 24.19.0 invocation passed six groups: XEC P2PKH sign/verify,
+shared-key agreement, seven bounded encryption lengths, stealth-key agreement,
+stamp/HD reconstruction after an in-memory WIF round trip, and changed payload
+commitments. The process exited naturally 0 in about 0.840 seconds, within a
+30-second owned-process bound; capture completed and stderr was empty.
+
+All keys are disposable synthetic testnet fixtures, held only in the child and
+never attached to Wallet, logged or persisted. The signing input is fabricated.
+Real Wallet/Relay/store constructors are used without setXPrivKey, init, Open,
+network or broadcast calls. The two unopened database paths stayed absent and
+all 2525 staged input bytes remained unchanged. Output effect fields describe
+the fixture's explicit actions and local observations, not an independent
+system-wide IO/network observer.
+
+Both sides of these comparisons use the existing implementations. This is API
+self-consistency/interop evidence, not an independent cryptographic or consensus
+oracle, funded transaction test, modern Signal session, whole-message delivery,
+VM qualification or security/alpha acceptance. Production algorithms are unchanged.
+The existing admitted controller owns staging, environment and process limits.
+
 ## Evidence and limits
 
 Local records are retained under:

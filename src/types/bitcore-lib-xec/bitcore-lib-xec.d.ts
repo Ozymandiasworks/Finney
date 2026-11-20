@@ -159,6 +159,7 @@ declare module 'bitcore-lib-xec' {
     readonly bn: crypto.BN
 
     static fromBuffer(data: Buffer, network: string): PrivateKey
+    static fromObject(o: unknown): PrivateKey
 
     toAddress(networkName?: string): Address
     toPublicKey(): PublicKey

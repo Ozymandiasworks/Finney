@@ -7,7 +7,10 @@ import { store as levelDbUtxoStore } from '../adapters/level-utxo-store'
 import { boot } from 'quasar/wrappers'
 import { Utxo, UtxoId } from 'src/cashweb/types/utxo'
 import { reactive } from 'vue'
-import { UtxoStore } from 'src/cashweb/wallet/storage/storage'
+import {
+  projectOrdinaryScriptDelta,
+  UtxoStore,
+} from 'src/cashweb/wallet/storage/storage'
 import { ChronikClient, WsEndpoint } from 'chronik-client'
 import { useWalletStore } from 'src/stores/wallet'
 import { useProfileStore } from 'src/stores/my-profile'
@@ -79,6 +82,11 @@ async function getWalletClient() {
   // FIXME: This shouldn't be necessary, but the GUI needs real time
   // balance updates. In the future, we should just aggregate a total over time here.
   const storageAdapter: UtxoStore = {
+    prepareOrdinaryScriptRefresh(address) {
+      return utxoStore.prepareOrdinaryScriptRefresh(address, delta => {
+        wallet.$patch(state => projectOrdinaryScriptDelta(state, delta))
+      })
+    },
     getById(id: UtxoId) {
       return utxoStore.getById(id)
     },

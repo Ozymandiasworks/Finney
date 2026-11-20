@@ -237,31 +237,17 @@ export class Wallet {
     address: string
     utxos: Utxo[]
   }) {
-    const ids = utxos.map(output => calcUtxoId(output))
-    const foundIds = []
+    const { storage, isCurrent } = this.captureOutpointLookup()
+    const apply = this.prepareOrdinaryScriptRefresh(storage, address)
+    await apply(utxos, isCurrent)
+  }
 
-    // Remove missing utxos
-    const utxoMap = this.storage.getUtxoMap()
-    for (const [utxoId, utxo] of utxoMap) {
-      if (utxo.address !== address) {
-        continue
-      }
-      const index = ids.indexOf(utxoId)
-      foundIds.push(utxoId)
-      if (index !== -1) {
-        continue
-      }
-      this.deleteUtxo(utxoId)
-    }
-
-    // Add new unspent UTXO
-    for (const utxo of utxos) {
-      const utxoId = calcUtxoId(utxo)
-      if (foundIds.includes(utxoId)) {
-        continue
-      }
-      this.putUtxo(utxo)
-    }
+  private prepareOrdinaryScriptRefresh(storage: UtxoStore, address: string) {
+    assert(
+      typeof storage.prepareOrdinaryScriptRefresh === 'function',
+      'Wallet store does not support ordinary script refresh',
+    )
+    return storage.prepareOrdinaryScriptRefresh(address)
   }
 
   private captureOutpointLookup() {
@@ -357,24 +343,35 @@ export class Wallet {
   }
 
   async updateUTXOsFromPkh(pkh: string) {
-    const { chronikClient, isCurrent } = this.captureOutpointLookup()
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
     assert(chronikClient, 'missing client in updateUTXOsFromScriptHash')
     try {
       const addressData = this.addressDataByPkh.get(pkh)
       assert(addressData, `missing addressData for pkh ${pkh}`)
+      const { address, privKey } = addressData
+      const isAddressCurrent = () =>
+        isCurrent() &&
+        this.addressDataByPkh.get(pkh) === addressData &&
+        addressData.address === address &&
+        addressData.privKey === privKey
+      const apply = this.prepareOrdinaryScriptRefresh(storage, address)
       const chronikUtxos = await chronikClient.script('p2pkh', pkh).utxos()
-      if (!isCurrent() || this.addressDataByPkh.get(pkh) !== addressData) {
+      if (!isAddressCurrent()) {
         return
       }
-      const utxos: Utxo[] = chronikUtxos.utxos.map(utxo => ({
-        txId: utxo.outpoint.txid,
-        outputIndex: utxo.outpoint.outIdx,
-        satoshis: Number(utxo.sats),
-        type: 'p2pkh',
-        address: addressData.address,
-        privKey: addressData.privKey,
-      }))
-      await this.refreshUTXOsByAddr({ address: addressData.address, utxos })
+      assert(Array.isArray(chronikUtxos.utxos), 'Invalid script UTXO response')
+      const utxos: Utxo[] = chronikUtxos.utxos.map(utxo => {
+        assert(typeof utxo.sats === 'bigint', 'Invalid script UTXO amount')
+        return {
+          txId: utxo.outpoint.txid,
+          outputIndex: utxo.outpoint.outIdx,
+          satoshis: Number(utxo.sats),
+          type: 'p2pkh',
+          address,
+          privKey,
+        }
+      })
+      await apply(utxos, isAddressCurrent)
     } catch (err) {
       console.error('error in updateUTXOsFromPkh', err, pkh)
     }

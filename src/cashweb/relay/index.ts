@@ -19,7 +19,7 @@ import { arrayBufferToBase64 } from './images'
 
 import { PayloadConstructor } from './crypto'
 import { messageMixin, type ParsedMessage } from './extension'
-import { calcUtxoId } from '../wallet/helpers'
+import { calcUtxoId, selectLiveStampOutpoint } from '../wallet/helpers'
 import assert from 'assert'
 import { Payment } from '../bip70/paymentrequest_pb'
 
@@ -31,6 +31,7 @@ import {
   Networks,
   Address,
   PrivateKey,
+  Script,
 } from 'bitcore-lib-xec'
 import { MessageStore } from './storage/storage'
 import { Wallet } from '../wallet'
@@ -340,31 +341,11 @@ export class RelayClient extends ReadOnlyRelayClient {
     const chronikClient = inputs ? inputs.chronikClient : wallet.chronikClient
     assert(chronikClient, 'Chronik is unavailable while resolving stamps')
 
-    const response = await chronikClient.address(persistedStamp.address).utxos()
-    const matching = response.utxos.filter(
-      utxo => Number(utxo.sats) === persistedStamp.satoshis,
-    )
-    if (matching.length === 0) {
-      return null
-    }
-
-    const persistedId = calcUtxoId(persistedStamp)
-    const exact = matching.find(
-      utxo => `${utxo.outpoint.txid}_${utxo.outpoint.outIdx}` === persistedId,
-    )
-    assert(
-      exact || matching.length === 1,
-      'More than one matching XEC output exists at the received stamp address',
-    )
-    const live = exact || matching[0]
-
-    return {
-      ...persistedStamp,
-      txId: live.outpoint.txid,
-      outputIndex: live.outpoint.outIdx,
-      satoshis: Number(live.sats),
-      privKey,
-    }
+    const stamp = { ...persistedStamp }
+    const expectedScript = Script.buildPublicKeyHashOut(stamp.address).toHex()
+    const response = await chronikClient.address(stamp.address).utxos()
+    const outpoint = selectLiveStampOutpoint(response, expectedScript, stamp)
+    return outpoint ? { ...stamp, ...outpoint, privKey } : null
   }
 
   private async validateReceivedOutput(

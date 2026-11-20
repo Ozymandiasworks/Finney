@@ -123,25 +123,33 @@ export class Wallet {
     this.chronikListenerInit = listenerInit
     const chronikClient = this.chronikClient
     const chronikWs = this.chronikWs
+    const isCurrent = () =>
+      this.chronikListenerInit === listenerInit &&
+      this.chronikClient === chronikClient &&
+      this.chronikWs === chronikWs
     this.txIdHandled = new Set()
     const t0 = Date.now()
     this.initAddresses()
     const initAddressTime = Date.now()
     await this.updateHDUTXOs()
     const updateUTXOTime = Date.now()
+    if (!isCurrent()) {
+      return
+    }
     try {
-      await this.startListeners()
+      await this.startListenersOn(chronikWs, isCurrent)
+      if (!isCurrent()) {
+        return
+      }
       const timer = this.chronikPollingTimer
-      if (
-        timer !== undefined &&
-        this.chronikListenerInit === listenerInit &&
-        this.chronikClient === chronikClient &&
-        this.chronikWs === chronikWs
-      ) {
+      if (timer !== undefined) {
         clearInterval(timer)
         this.chronikPollingTimer = undefined
       }
     } catch (err) {
+      if (!isCurrent()) {
+        return
+      }
       console.warn(
         'Chronik WebSocket unavailable; using HTTP UTXO polling fallback',
         err,
@@ -370,8 +378,14 @@ export class Wallet {
     }, intervalMs)
   }
 
-  async startListeners() {
-    const chronikWs = this.chronikWs
+  startListeners(): Promise<void> {
+    return this.startListenersOn(this.chronikWs)
+  }
+
+  private async startListenersOn(
+    chronikWs: WsEndpoint | undefined,
+    isCurrent?: () => boolean,
+  ) {
     assert(chronikWs, 'missing WebSocket client in startListeners')
 
     chronikWs.onMessage = msg => this.addressUpdated(msg)
@@ -382,6 +396,9 @@ export class Wallet {
     await chronikWs.waitForOpen()
 
     for (const key of [...this.walletKeys, ...this.changeKeys]) {
+      if (isCurrent?.() === false) {
+        return
+      }
       chronikWs.subscribeToScript(
         'p2pkh',
         key.privKey.toAddress().hashBuffer.toString('hex'),

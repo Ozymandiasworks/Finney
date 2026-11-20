@@ -64,6 +64,7 @@ export class Wallet {
   chronikPollingTimer: ReturnType<typeof setInterval> | undefined
   chronikPollingInFlight = false
   private chronikListenerInit: symbol | undefined
+  private chronikListenerDispatch: symbol | undefined
 
   constructor(
     storage: UtxoStore,
@@ -93,6 +94,7 @@ export class Wallet {
     }
     if (clientChanged || this.chronikWs !== chronikWs) {
       this.chronikListenerInit = undefined
+      this.chronikListenerDispatch = undefined
     }
     this.chronikClient = chronikClient
     this.chronikWs = chronikWs
@@ -121,12 +123,12 @@ export class Wallet {
     }
     const listenerInit = Symbol()
     this.chronikListenerInit = listenerInit
-    const chronikClient = this.chronikClient
     const chronikWs = this.chronikWs
+    const { isCurrent: isCurrentWallet } = this.captureOutpointLookup()
     const isCurrent = () =>
       this.chronikListenerInit === listenerInit &&
-      this.chronikClient === chronikClient &&
-      this.chronikWs === chronikWs
+      this.chronikWs === chronikWs &&
+      isCurrentWallet()
     this.txIdHandled = new Set()
     const t0 = Date.now()
     this.initAddresses()
@@ -413,7 +415,19 @@ export class Wallet {
   ) {
     assert(chronikWs, 'missing WebSocket client in startListeners')
 
-    chronikWs.onMessage = msg => this.addressUpdated(msg)
+    const listenerDispatch = Symbol()
+    const { isCurrent: isCurrentWallet } = this.captureOutpointLookup()
+    this.chronikListenerDispatch = listenerDispatch
+    chronikWs.onMessage = msg => {
+      if (
+        this.chronikListenerDispatch !== listenerDispatch ||
+        this.chronikWs !== chronikWs ||
+        !isCurrentWallet()
+      ) {
+        return
+      }
+      return this.addressUpdated(msg)
+    }
 
     // Current Chronik requires the websocket to be open before we register
     // script subscriptions. The endpoint automatically reconnects and restores

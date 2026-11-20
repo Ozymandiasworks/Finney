@@ -70,6 +70,13 @@ type StampRestorationInputs = {
   chronikClient: Wallet['chronikClient']
 }
 
+class StaleStampProofResultError extends Error {
+  constructor(readonly acceptedTxid: string) {
+    super('Stamp redemption was accepted. Its proof context is no longer current.')
+    this.name = 'StaleStampProofResultError'
+  }
+}
+
 function getErrorResponse(err: unknown): HttpResponseLike | undefined {
   if (typeof err !== 'object' || err === null || !('response' in err)) {
     return undefined
@@ -192,6 +199,7 @@ export class RelayClient extends ReadOnlyRelayClient {
   messageConstructor: MessageConstructor
   token?: string
   private stampRestorationWalletBinding = Symbol()
+  private stampProofAuthBinding = Symbol()
   private readonly receivingMessages = new Map<
     string,
     Promise<ReceivedMessageWrapper | null>
@@ -230,6 +238,9 @@ export class RelayClient extends ReadOnlyRelayClient {
   }
 
   setToken(token: string) {
+    if (this.token !== token) {
+      this.stampProofAuthBinding = Symbol()
+    }
     this.token = token
   }
 
@@ -592,7 +603,42 @@ export class RelayClient extends ReadOnlyRelayClient {
     const wallet = this.wallet
     assert(wallet, 'Wallet not available for stamp redemption test')
 
-    const message = await this.messageStore.getMessage(digest)
+    const storage = wallet.storage
+    const walletBinding = this.stampRestorationWalletBinding
+    const restorationBinding = wallet.stampRestorationBinding
+    const authBinding = this.stampProofAuthBinding
+    const messageStore = this.messageStore
+    const relayUrl = this.url
+    const relayNetwork = this.networkName
+    const walletNetwork = wallet.networkName
+    const payloadConstructor = this.payloadConstructor
+    const derivationNetwork = payloadConstructor.networkName
+    const token = this.token
+    const inputs: StampRestorationInputs = {
+      wallet,
+      identityPrivateKey: wallet.identityPrivKey,
+      chronikClient: wallet.chronikClient,
+    }
+    const isCurrent = () =>
+      this.wallet === wallet &&
+      this.stampRestorationWalletBinding === walletBinding &&
+      wallet.stampRestorationBinding === restorationBinding &&
+      wallet.storage === storage &&
+      wallet.identityPrivKey === inputs.identityPrivateKey &&
+      wallet.chronikClient === inputs.chronikClient &&
+      wallet.networkName === walletNetwork &&
+      this.messageStore === messageStore &&
+      this.url === relayUrl &&
+      this.networkName === relayNetwork &&
+      this.payloadConstructor === payloadConstructor &&
+      payloadConstructor.networkName === derivationNetwork &&
+      this.stampProofAuthBinding === authBinding &&
+      this.token === token
+    const contextChanged = 'Stamp redemption proof context changed'
+    const assertCurrent = () => assert(isCurrent(), contextChanged)
+
+    const message = await messageStore.getMessage(digest)
+    assertCurrent()
     assert(message, 'Message not found for stamp redemption test')
     assert(
       !message.message.outbound,
@@ -611,9 +657,11 @@ export class RelayClient extends ReadOnlyRelayClient {
     // ask Chronik for the canonical live XEC outpoint. Do not depend on a
     // cached wallet entry here: historical stale outpoint IDs may already have
     // been deleted from the wallet store during startup validation.
+    assertCurrent()
     const derivedStamps = this.deriveReceivedStampKeys(
       digest,
       persistedStampUtxos,
+      inputs,
     )
     assert(
       derivedStamps.length === persistedStampUtxos.length,
@@ -622,10 +670,13 @@ export class RelayClient extends ReadOnlyRelayClient {
 
     const stampUtxos: Utxo[] = []
     for (const item of derivedStamps) {
+      assertCurrent()
       const resolved = await this.resolveLiveReceivedStamp(
         item.persistedStamp,
         item.privKey,
+        inputs,
       )
+      assertCurrent()
       assert(
         resolved,
         'The received stamp address has no matching unspent XEC output',
@@ -645,7 +696,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     }
 
     const stampIds = new Set(stampUtxos.map(calcUtxoId))
-    const supportUtxo = [...wallet.storage.getUtxoMap().values()].find(
+    const supportUtxo = [...storage.getUtxoMap().values()].find(
       utxo =>
         utxo.type === 'p2pkh' &&
         !utxo.frozen &&
@@ -658,7 +709,9 @@ export class RelayClient extends ReadOnlyRelayClient {
     )
 
     const stagedUtxos = [...stampUtxos, supportUtxo]
+    assertCurrent()
     const checks = await wallet.checkAndFixUtxos(stagedUtxos)
+    assertCurrent()
     assert(
       checks.every(check => check),
       'One of the redemption-test UTXOs is no longer unspent',
@@ -668,22 +721,25 @@ export class RelayClient extends ReadOnlyRelayClient {
     const changeKey = wallet.changeKeys[randomChangeIdx]
     assert(changeKey, 'No change key available for redemption test')
 
+    const pubkey = changeKey.privKey.toPublicKey()
+    const stampUtxoIds = stampUtxos.map(calcUtxoId)
+    assertCurrent()
     const result = await wallet.forwardUTXOsToPubkey({
       utxos: stagedUtxos,
-      pubkey: changeKey.privKey.toPublicKey(),
+      pubkey,
       allowUnstoredUtxos: true,
     })
-    assert(result.transaction, 'Unable to construct stamp redemption proof')
-
-    console.log(
-      'FINNEY STAMP REDEMPTION PROOF SUCCESS',
-      result.transaction.txid,
-      stampUtxos.map(calcUtxoId),
-    )
-    return {
-      txid: result.transaction.txid,
-      stampUtxoIds: stampUtxos.map(calcUtxoId),
+    const txid = result.transaction?.txid
+    if (!isCurrent()) {
+      if (txid) {
+        throw new StaleStampProofResultError(txid)
+      }
+      throw new Error(contextChanged)
     }
+    assert(txid, 'Unable to construct stamp redemption proof')
+
+    console.log('FINNEY STAMP REDEMPTION PROOF SUCCESS', txid, stampUtxoIds)
+    return { txid, stampUtxoIds }
   }
 
   async deleteMessage(digest: string) {

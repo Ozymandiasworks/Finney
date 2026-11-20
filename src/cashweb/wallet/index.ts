@@ -46,6 +46,13 @@ type AddressGenerator = (txnNumber: number) => (output: number) => PublicKey
 // UnspendOutpout.fromObject can work with this
 type BuildableUtxo = Utxo & { script?: string }
 
+class ObsoleteUtxoValidationError extends Error {
+  constructor() {
+    super('Wallet context changed during UTXO validation')
+    this.name = 'ObsoleteUtxoValidationError'
+  }
+}
+
 export class Wallet {
   storage: UtxoStore
   networkName: string
@@ -262,6 +269,7 @@ export class Wallet {
     const chronikClient = this.chronikClient
     const binding = this.restorationBinding
     return {
+      storage,
       chronikClient,
       isCurrent: () =>
         this.storage === storage &&
@@ -501,28 +509,62 @@ export class Wallet {
   }
 
   async checkAndFixUtxos(utxos: Utxo[], unfreeze = false): Promise<boolean[]> {
-    const utxoIds = utxos.map(calcUtxoId)
-    console.log(`Checking UTXOs ${utxoIds}`)
-    const currentByAddress = await this.readLiveOutpointIds(
-      utxos.map(utxo => utxo.address),
-      this.chronikClient,
-    )
-
-    return utxos.map((utxo, idx) => {
-      const utxoId = utxoIds[idx]
-      const isUnspent = currentByAddress.get(utxo.address)?.has(utxoId) === true
-      if (isUnspent) {
-        console.log('UTXO is valid', utxoId)
-        if (unfreeze) {
-          this.unfreezeUtxo(utxoId)
-        }
-        return true
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
+    const assertCurrent = () => {
+      if (!isCurrent()) {
+        throw new ObsoleteUtxoValidationError()
       }
-
-      console.log('UTXO no longer unspent, deleting local UTXO', utxoId)
-      this.storage.deleteById(utxoId)
-      return false
+    }
+    const candidates = utxos.map(({ txId, outputIndex, address }) => {
+      const id = calcUtxoId({ txId, outputIndex })
+      const cached = unfreeze ? storage.getById(id) : undefined
+      return {
+        id,
+        address,
+        txId,
+        outputIndex,
+        cached:
+          cached &&
+          cached.address === address &&
+          cached.txId === txId &&
+          cached.outputIndex === outputIndex
+            ? cached
+            : undefined,
+      }
     })
+    console.log(`Checking UTXOs ${candidates.map(({ id }) => id)}`)
+    const currentByAddress = await this.readLiveOutpointIds(
+      candidates.map(({ address }) => address),
+      chronikClient,
+    )
+    assertCurrent()
+
+    const results = candidates.map(
+      ({ id, address, txId, outputIndex, cached }) => {
+        const isUnspent = currentByAddress.get(address)?.has(id) === true
+        if (isUnspent) {
+          console.log('UTXO is valid', id)
+          if (
+            cached &&
+            storage.getById(id) === cached &&
+            cached.address === address &&
+            cached.txId === txId &&
+            cached.outputIndex === outputIndex
+          ) {
+            assertCurrent()
+            this.unfreezeUtxo(id)
+          }
+          return true
+        }
+
+        console.log('UTXO no longer unspent, deleting local UTXO', id)
+        assertCurrent()
+        storage.deleteById(id)
+        return false
+      },
+    )
+    assertCurrent()
+    return results
   }
 
   async fixUtxos(utxos: Utxo[]) {
@@ -530,20 +572,62 @@ export class Wallet {
     // are possibly just out of sync with the mempool.
     const utxoIds = utxos.map(calcUtxoId)
     try {
+      const { storage, isCurrent } = this.captureOutpointLookup()
       // Unfreeze UTXO if confirmed to be unspent else delete
       // WARNING: This is not thread-safe, do not call when others hold the UTXO
       const storageUtxos = utxoIds.flatMap(utxoId => {
-        const utxo = this.storage.getById(utxoId)
+        const utxo = storage.getById(utxoId)
         if (utxo === undefined) {
           console.log(`Missing UTXO for ${utxoId}`)
           return []
         }
         return [utxo]
       })
-      const utxosAreUnspent = await this.checkAndFixUtxos(storageUtxos)
-      selectUnspentUtxoIds(storageUtxos, utxosAreUnspent).forEach(utxoId => {
+      const outpoints = storageUtxos.map(({ txId, outputIndex, address }) => ({
+        txId,
+        outputIndex,
+        address,
+      }))
+      const originalRows = new Map(
+        outpoints.map((outpoint, idx) => [
+          calcUtxoId(outpoint),
+          { utxo: storageUtxos[idx], address: outpoint.address },
+        ] as const),
+      )
+      if (!isCurrent()) {
+        return
+      }
+      let utxosAreUnspent: boolean[]
+      try {
+        utxosAreUnspent = await this.checkAndFixUtxos(storageUtxos)
+      } catch (err) {
+        if (err instanceof ObsoleteUtxoValidationError) {
+          return
+        }
+        throw err
+      }
+      if (!isCurrent()) {
+        return
+      }
+      const unspentIds = selectUnspentUtxoIds(outpoints, utxosAreUnspent)
+      for (const utxoId of unspentIds) {
+        if (!isCurrent()) {
+          return
+        }
+        const original = originalRows.get(utxoId)
+        if (
+          !original ||
+          storage.getById(utxoId) !== original.utxo ||
+          original.utxo.address !== original.address ||
+          calcUtxoId(original.utxo) !== utxoId
+        ) {
+          continue
+        }
+        if (!isCurrent()) {
+          return
+        }
         this.unfreezeUtxo(utxoId)
-      })
+      }
     } catch (err) {
       console.error('error fixing UTXOs', err, utxoIds)
       throw err

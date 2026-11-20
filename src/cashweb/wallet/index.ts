@@ -53,6 +53,20 @@ class ObsoleteUtxoValidationError extends Error {
   }
 }
 
+class ForwardingSubmissionUnknownError extends Error {
+  constructor(readonly txid: string) {
+    super('Forwarding transaction submission outcome is unknown')
+    this.name = 'ForwardingSubmissionUnknownError'
+  }
+}
+
+class ForwardingCleanupPendingError extends Error {
+  constructor(readonly acceptedTxid: string) {
+    super('Forwarding transaction accepted. Local cleanup needs reconciliation.')
+    this.name = 'ForwardingCleanupPendingError'
+  }
+}
+
 export class Wallet {
   storage: UtxoStore
   networkName: string
@@ -667,16 +681,17 @@ export class Wallet {
     pubkey: PublicKey
     allowUnstoredUtxos?: boolean
   }) {
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
     let transaction = new Transaction()
 
     const signingKeys = []
     let satoshis = 0
 
     const stagedUtxos = []
+    const cleanupRows = new Map<string, Utxo | undefined>()
     for (const passedInUtxo of utxos) {
-      const storedOutpoint: BuildableUtxo | undefined = this.storage.getById(
-        calcUtxoId(passedInUtxo),
-      )
+      const id = calcUtxoId(passedInUtxo)
+      const storedOutpoint = storage.getById(id)
       const outpoint: BuildableUtxo | undefined = storedOutpoint
         ? storedOutpoint
         : allowUnstoredUtxos
@@ -685,6 +700,12 @@ export class Wallet {
       if (!outpoint) {
         continue
       }
+      assert(calcUtxoId(outpoint) === id, 'Wallet outpoint does not match its ID')
+      assert(
+        !cleanupRows.has(id) || cleanupRows.get(id) === storedOutpoint,
+        'Wallet outpoint changed during forwarding preparation',
+      )
+      cleanupRows.set(id, storedOutpoint)
       stagedUtxos.push(outpoint)
       outpoint.script = Script.buildPublicKeyHashOut(outpoint.address).toHex()
       signingKeys.push(outpoint.privKey)
@@ -712,18 +733,44 @@ export class Wallet {
     transaction = transaction.sign(signingKeys)
 
     const txHex = transaction.toString()
+    const txid = transaction.txid
+    assert(
+      typeof txid === 'string' && txid.length === 64 && /^[0-9a-f]{64}$/.test(txid),
+      'Invalid signed forwarding transaction ID',
+    )
+    assert(chronikClient, 'missing client in forwardUTXOsToPubkey')
+    assert(isCurrent(), 'Wallet context changed before forwarding submission')
+
     try {
-      const chronikClient = this.chronikClient
-      assert(chronikClient, 'missing client in forwardUTXOsToPubkey')
-      const broadcastResult = await chronikClient.broadcastTx(txHex)
-      console.log('Successfully broadcast tx', broadcastResult.txid)
-      // TODO: we shouldn't be dealing with this here. Leaky abstraction
-      stagedUtxos.map(utxo => this.storage.deleteById(calcUtxoId(utxo)))
-    } catch (err) {
-      console.error(err)
-      // Fix UTXOs if tx broadcast fails
-      await this.fixUtxos(stagedUtxos)
-      throw new Error('Error broadcasting forwarding transaction')
+      const receipt: unknown = await chronikClient.broadcastTx(txHex)
+      assert(
+        receipt !== null &&
+          typeof receipt === 'object' &&
+          !Array.isArray(receipt) &&
+          Object.getOwnPropertyDescriptor(receipt, 'txid')?.value === txid,
+        'Unmatched forwarding receipt',
+      )
+    } catch {
+      throw new ForwardingSubmissionUnknownError(txid)
+    }
+
+    try {
+      const assertCleanupRow = (id: string, expected: Utxo | undefined) => {
+        assert(isCurrent())
+        const current = storage.getById(id)
+        assert(current === expected && (!current || calcUtxoId(current) === id))
+        assert(isCurrent())
+      }
+      for (const [id, expected] of cleanupRows) {
+        assertCleanupRow(id, expected)
+      }
+      for (const [id, expected] of cleanupRows) {
+        assertCleanupRow(id, expected)
+        storage.deleteById(id)
+      }
+      assert(isCurrent())
+    } catch {
+      throw new ForwardingCleanupPendingError(txid)
     }
     return { transaction, usedUtxos: stagedUtxos }
   }

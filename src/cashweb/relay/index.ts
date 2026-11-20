@@ -691,38 +691,62 @@ export class RelayClient extends ReadOnlyRelayClient {
       typeof digest === 'string',
       'message digest was not a string in deleteMessage',
     )
-    assert(
-      this.wallet,
-      'Attempting to delete a message with no wallet available',
-    )
+    const wallet = this.wallet
+    assert(wallet, 'Attempting to delete a message with no wallet available')
 
-    const message = await this.messageStore.getMessage(digest)
+    const walletBinding = this.stampRestorationWalletBinding
+    const restorationBinding = wallet.stampRestorationBinding
+    const storage = wallet.storage
+    const walletNetwork = wallet.networkName
+    const messageStore = this.messageStore
+    const relayUrl = this.url
+    const relayNetwork = this.networkName
+    const token = this.token
+    const assertCurrent = () => {
+      assert(
+        this.wallet === wallet &&
+          this.stampRestorationWalletBinding === walletBinding &&
+          wallet.stampRestorationBinding === restorationBinding &&
+          wallet.storage === storage &&
+          wallet.networkName === walletNetwork &&
+          this.messageStore === messageStore &&
+          this.url === relayUrl &&
+          this.networkName === relayNetwork &&
+          this.token === token,
+        'Message deletion context changed',
+      )
+    }
+
+    const message = await messageStore.getMessage(digest)
+    assertCurrent()
     assert(message, 'message not found?')
 
     // Send utxos to a change address
-    const randomChangeIdx = (this.wallet.changeKeys.length * Math.random()) << 0
-    const changeKey = this.wallet.changeKeys[randomChangeIdx]
-    await this.wallet.forwardUTXOsToPubkey({
+    const randomChangeIdx = (wallet.changeKeys.length * Math.random()) << 0
+    const changeKey = wallet.changeKeys[randomChangeIdx]
+    await wallet.forwardUTXOsToPubkey({
       utxos: message.message.outpoints,
       pubkey: changeKey.privKey.toPublicKey(),
     })
-    assert(this.wallet.myAddress, 'Missing address? Wallet not loaded.')
-    const url = `${this.url}/messages/${this.toAPIAddress(
-      this.wallet.myAddress,
-    )}`
+    assertCurrent()
+    const address = wallet.myAddress
+    assert(address, 'Missing address? Wallet not loaded.')
+    const url = `${relayUrl}/messages/${this.toAPIAddress(address)}`
     await axios({
       method: 'delete',
       url,
-      headers: this.token
+      headers: token
         ? {
-            Authorization: this.token,
+            Authorization: token,
           }
         : undefined,
       params: {
         digest,
       },
     })
-    await this.messageStore.deleteMessage(digest)
+    assertCurrent()
+    await messageStore.deleteMessage(digest)
+    assertCurrent()
   }
 
   async putProfile(address: string, metadata: SignedPayload) {

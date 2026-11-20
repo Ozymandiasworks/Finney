@@ -240,7 +240,6 @@ export class Wallet {
       if (index !== -1) {
         continue
       }
-      ids.splice(index, 1)
       this.deleteUtxo(utxoId)
     }
 
@@ -254,18 +253,41 @@ export class Wallet {
     }
   }
 
+  private captureOutpointLookup() {
+    const storage = this.storage
+    const chronikClient = this.chronikClient
+    const binding = this.restorationBinding
+    return {
+      chronikClient,
+      isCurrent: () =>
+        this.storage === storage &&
+        this.chronikClient === chronikClient &&
+        this.restorationBinding === binding,
+    }
+  }
+
   async updateUTXOsFromTxid(txid: string) {
     // FIXME: Chronik sends out subscription hits on the same txid multiple
     // times if there are multiple addresses on it that you've subscribed to. it
     // causes a bunch of log spam. We don't need to handle them multiple times.
-    if (this.txIdHandled.has(txid)) {
+    const handled = this.txIdHandled
+    if (handled.has(txid)) {
       return
     }
-    this.txIdHandled.add(txid)
+    handled.add(txid)
     try {
-      const chronikClient = this.chronikClient
+      const { chronikClient, isCurrent } = this.captureOutpointLookup()
+      const addressDataByPkh = this.addressDataByPkh
       assert(chronikClient, 'missing client in updateUTXOsFromTxid')
       const tx = await chronikClient.tx(txid)
+      if (
+        !isCurrent() ||
+        this.txIdHandled !== handled ||
+        this.addressDataByPkh !== addressDataByPkh
+      ) {
+        handled.delete(txid)
+        return
+      }
       // Add new outputs that we subscribed tol
       for (const [outIdx, txOutput] of tx.outputs.entries()) {
         const script = Script.fromHex(txOutput.outputScript)
@@ -273,10 +295,10 @@ export class Wallet {
           continue
         }
         const pkh = script.getPublicKeyHash().toString('hex')
-        if (!this.addressDataByPkh.has(pkh)) {
+        if (!addressDataByPkh.has(pkh)) {
           continue
         }
-        const addressData = this.addressDataByPkh.get(pkh)
+        const addressData = addressDataByPkh.get(pkh)
         assert(addressData, `missing addressData for pkh ${pkh}`)
         const utxo: Utxo = {
           txId: txid,
@@ -299,10 +321,10 @@ export class Wallet {
           continue
         }
         const pkh = script.getPublicKeyHash().toString('hex')
-        if (!this.addressDataByPkh.has(pkh)) {
+        if (!addressDataByPkh.has(pkh)) {
           continue
         }
-        const addressData = this.addressDataByPkh.get(pkh)
+        const addressData = addressDataByPkh.get(pkh)
         assert(addressData, `missing addressData for pkh ${pkh}`)
         const utxo: Utxo = {
           txId: txInput.prevOut.txid,
@@ -317,18 +339,21 @@ export class Wallet {
       }
     } catch (err) {
       // make sure we clean up incase we fail and need to run this again.
-      this.txIdHandled.delete(txid)
+      handled.delete(txid)
       throw err
     }
   }
 
   async updateUTXOsFromPkh(pkh: string) {
-    const chronikClient = this.chronikClient
+    const { chronikClient, isCurrent } = this.captureOutpointLookup()
     assert(chronikClient, 'missing client in updateUTXOsFromScriptHash')
     try {
       const addressData = this.addressDataByPkh.get(pkh)
       assert(addressData, `missing addressData for pkh ${pkh}`)
       const chronikUtxos = await chronikClient.script('p2pkh', pkh).utxos()
+      if (!isCurrent() || this.addressDataByPkh.get(pkh) !== addressData) {
+        return
+      }
       const utxos: Utxo[] = chronikUtxos.utxos.map(utxo => ({
         txId: utxo.outpoint.txid,
         outputIndex: utxo.outpoint.outIdx,

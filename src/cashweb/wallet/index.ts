@@ -102,16 +102,18 @@ export class Wallet {
 
   setXPrivKey(xPrivKey: HDPrivateKey): Promise<void> {
     this.restorationBinding = Symbol()
-    this._xPrivKey = xPrivKey
     // TODO: we're just using the first key in the HD addresses for now
     // so that it'll be compatible (mostly) with other HD wallets.
     // We should do something to allow revocations in the future.
-    this._identityPrivKey = xPrivKey
+    const identityPrivKey = xPrivKey
       .deriveChild(44, true)
       .deriveChild(899, true)
       .deriveChild(0, true)
       .deriveChild(0)
       .deriveChild(0).privateKey
+
+    this._xPrivKey = xPrivKey
+    this._identityPrivKey = identityPrivKey
 
     return this.init()
   }

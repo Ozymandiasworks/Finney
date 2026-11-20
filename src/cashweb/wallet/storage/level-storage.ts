@@ -3,7 +3,12 @@ import level, { LevelDB, LevelDBBatchOperation } from 'level'
 import { join } from 'path'
 import { PrivateKey } from 'bitcore-lib-xec'
 
-import { OrdinaryScriptDelta, OrdinaryScriptRefresh, UtxoStore } from './storage'
+import {
+  OrdinaryScriptDelta,
+  OrdinaryScriptRefresh,
+  UtxoDeleteAdmission,
+  UtxoStore,
+} from './storage'
 import { OutpointIterator } from './outpoint-iterator'
 import { calcUtxoId } from '../helpers'
 import { Utxo, UtxoId } from 'src/cashweb/types/utxo'
@@ -492,12 +497,20 @@ export class LevelUtxoStore implements UtxoStore {
   }
 
   deleteById(id: UtxoId): void {
+    void this.admitDelete(id)
+  }
+
+  deleteByIdWithReceipt(id: UtxoId): UtxoDeleteAdmission {
+    return { settlement: this.admitDelete(id), projectionFailed: false }
+  }
+
+  private admitDelete(id: UtxoId): Promise<void> {
     this.assertMutationAdmission()
     const db = this.db
     this.eagerMutationRevision = Symbol()
     this.cache.delete(id)
     this.deletedUtxos.add(id)
-    void this.enqueue('delete', () => db.del(id))
+    return this.enqueue('delete', () => db.del(id))
   }
 
   put(outpoint: Utxo): void {

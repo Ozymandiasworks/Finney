@@ -59,10 +59,16 @@ export function projectOrdinaryScriptDelta(
   }
 }
 
+export interface UtxoDeleteAdmission {
+  readonly settlement: Promise<void>
+  readonly projectionFailed: boolean
+}
+
 export interface UtxoStore {
   prepareOrdinaryScriptRefresh?(address: string): OrdinaryScriptRefresh
   getById(id: UtxoId): Utxo | undefined
   deleteById(id: UtxoId): void
+  deleteByIdWithReceipt?(id: UtxoId): UtxoDeleteAdmission
   put(outpoint: Utxo): void
   freezeById(outpointId: UtxoId): void
   unfreezeById(outpointId: UtxoId): void

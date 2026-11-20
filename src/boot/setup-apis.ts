@@ -94,6 +94,17 @@ async function getWalletClient() {
       wallet.removeUTXO(id)
       return utxoStore.deleteById(id)
     },
+    deleteByIdWithReceipt(id: UtxoId) {
+      const admission = utxoStore.deleteByIdWithReceipt(id)
+      try {
+        wallet.$patch(state =>
+          projectOrdinaryScriptDelta(state, { added: [], removed: [id] }),
+        )
+      } catch {
+        return { ...admission, projectionFailed: true }
+      }
+      return admission
+    },
     put(outpoint: Utxo) {
       wallet.addUTXO(Object.freeze({ ...outpoint }))
       return utxoStore.put(outpoint)

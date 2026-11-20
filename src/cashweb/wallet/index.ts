@@ -719,6 +719,12 @@ export class Wallet {
       return { transaction: null, usedIDs: [] }
     }
 
+    const deleteByIdWithReceipt = storage.deleteByIdWithReceipt
+    assert(
+      typeof deleteByIdWithReceipt === 'function',
+      'Wallet store does not support forwarding cleanup receipts',
+    )
+
     const standardUtxoSize = 35 // 1 extra byte because we don't want to underrun
     const txnSize = this._estimateSize(transaction) + standardUtxoSize
     const fees = txnSize * minFeePerByte
@@ -754,6 +760,8 @@ export class Wallet {
       throw new ForwardingSubmissionUnknownError(txid)
     }
 
+    const cleanupReceipts: Promise<boolean>[] = []
+    let admissionFailed = false
     try {
       const assertCleanupRow = (id: string, expected: Utxo | undefined) => {
         assert(isCurrent())
@@ -766,10 +774,24 @@ export class Wallet {
       }
       for (const [id, expected] of cleanupRows) {
         assertCleanupRow(id, expected)
-        storage.deleteById(id)
+        const admission = deleteByIdWithReceipt.call(storage, id)
+        const settlement = admission?.settlement
+        assert(settlement && typeof settlement.then === 'function')
+        cleanupReceipts.push(
+          Promise.resolve(settlement).then(
+            () => true,
+            () => false,
+          ),
+        )
+        assert(admission.projectionFailed === false)
       }
       assert(isCurrent())
     } catch {
+      admissionFailed = true
+    }
+
+    const settled = await Promise.all(cleanupReceipts)
+    if (admissionFailed || settled.includes(false) || !isCurrent()) {
       throw new ForwardingCleanupPendingError(txid)
     }
     return { transaction, usedUtxos: stagedUtxos }

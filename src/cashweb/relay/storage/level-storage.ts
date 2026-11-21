@@ -112,23 +112,33 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async getMessage(payloadDigest: string): Promise<MessageWrapper | undefined> {
+    let value: string
     try {
-      const value = await this.db.get(payloadDigest)
-      const message = JSON.parse(value)
-      if (
-        message === null ||
-        typeof message !== 'object' ||
-        Array.isArray(message)
-      ) {
-        throw new Error('Invalid stored message')
-      }
-      return message
+      value = await this.db.get(payloadDigest)
     } catch (err: any) {
-      if (err.type === 'NotFoundError') {
+      if (err?.type === 'NotFoundError') {
         return
       }
       throw err
     }
+
+    let message
+    try {
+      message = JSON.parse(value)
+    } catch {
+      // Decoder errors may include the stored value.
+      throw new Error('Invalid stored message')
+    }
+    if (
+      message === null ||
+      typeof message !== 'object' ||
+      Array.isArray(message) ||
+      (Object.prototype.hasOwnProperty.call(message, 'index') &&
+        (typeof message.index !== 'string' || message.index !== payloadDigest))
+    ) {
+      throw new Error('Invalid stored message')
+    }
+    return message
   }
 
   async deleteMessage(payloadDigest: string): Promise<void> {

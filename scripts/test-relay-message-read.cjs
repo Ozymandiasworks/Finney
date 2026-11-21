@@ -6,7 +6,7 @@ const { createRequire } = require('node:module')
 
 const groups = []
 const cleanupErrors = []
-const ids = ['R01', 'R02', 'R03', 'R04', 'R05']
+const ids = ['R01', 'R02', 'R03', 'R04', 'R05', 'R06']
 let fixtureRoot
 let nativeLoad
 let handlesClosed = 0
@@ -65,21 +65,43 @@ async function main() {
         items: [{ type: 'text', text: 'PUBLIC-DUMMY' }], outpoints: [], senderAddress: 'PUBLIC-SENDER',
       },
     }
-    const objects = [ordinary, { legacy: 'PUBLIC-LEGACY', nested: { retained: true } }, {}]
+    const annotated = {
+      ...ordinary, index: 'PUBLIC-ANNOTATED',
+      receivedStampPositions: [{ outpointId: 'PUBLIC-OUTPOINT', transactionOrdinal: 0, voutOrdinal: 0 }],
+    }
+    const objects = [
+      [ordinary.index, ordinary],
+      [annotated.index, annotated],
+      ['object-legacy', { legacy: 'PUBLIC-LEGACY', nested: { retained: true } }],
+      ['object-empty', {}],
+    ]
     const invalid = [null, [], [1], true, 0, 'PUBLIC-STRING']
+    const marker = 'PUBLIC-STORED-CONTENT'
+    const syntax = marker
+    const wrongIndices = [
+      'different-' + marker, 'BINDING-1', null, 0, {},
+    ].map((index, number) => [`binding-${number}`, JSON.stringify({ ...ordinary, index })])
     await store.db.batch([
-      ...objects.map((value, index) => ({ type: 'put', key: 'object-' + index, value: JSON.stringify(value) })),
+      ...objects.map(([key, value]) => ({ type: 'put', key, value: JSON.stringify(value) })),
       ...invalid.map((value, index) => ({ type: 'put', key: 'invalid-' + index, value: JSON.stringify(value) })),
-      { type: 'put', key: 'syntax', value: '{' },
+      { type: 'put', key: 'syntax', value: syntax },
+      ...wrongIndices.map(([key, value]) => ({ type: 'put', key, value })),
     ])
+    const invalidStored = error => {
+      assert.equal(error.name, 'Error')
+      assert.equal(error.message, 'Invalid stored message')
+      assert.equal(error.cause, undefined)
+      assert.equal(String(error.stack).includes(marker), false)
+      return true
+    }
     const cases = [
       ['R01', async () => {
-        for (let index = 0; index < objects.length; index++) {
-          const result = await store.getMessage('object-' + index)
-          assert.deepEqual(result, objects[index])
-          assert.equal(JSON.stringify(result), JSON.stringify(objects[index]))
+        for (const [key, value] of objects) {
+          const result = await store.getMessage(key)
+          assert.deepEqual(result, value)
+          assert.equal(JSON.stringify(result), JSON.stringify(value))
         }
-        return { ordinaryAndLegacyObjects: 3, deepAndSerializedEquality: true }
+        return { ordinaryAndLegacyObjects: objects.length, deepAndSerializedEquality: true }
       }],
       ['R02', async () => {
         assert.equal(await store.getMessage('PUBLIC-MISSING'), undefined)
@@ -94,14 +116,17 @@ async function main() {
         return { rejectedValues: invalid, count: 6 }
       }],
       ['R04', async () => {
-        await assert.rejects(store.getMessage('syntax'), SyntaxError)
-        return { malformedJsonRetainsSyntaxError: true }
+        await assert.rejects(store.getMessage('syntax'), invalidStored)
+        assert.equal(await store.db.get('syntax'), syntax)
+        return { sanitizedMalformedJson: true, originalRawPreserved: true }
       }],
       ['R05', async () => {
         const db = store.db
         const original = db.get
         const descriptor = Object.getOwnPropertyDescriptor(db, 'get')
-        const expected = new Error('Synthetic provider read failure')
+        const expected = Object.assign(new Error('Synthetic provider read failure'), {
+          notFound: true, code: 'LEVEL_NOT_FOUND',
+        })
         let calls = 0
         db.get = function (key) {
           assert.equal(this, db)
@@ -117,8 +142,15 @@ async function main() {
           else delete db.get
         }
         assert.equal(db.get, original)
-        assert.deepEqual(await store.getMessage('object-0'), ordinary)
+        assert.deepEqual(await store.getMessage(ordinary.index), ordinary)
         return { exactErrorIdentity: true, seamCalls: calls, providerRestoredAndRead: true }
+      }],
+      ['R06', async () => {
+        for (const [key, bytes] of wrongIndices) {
+          await assert.rejects(store.getMessage(key), invalidStored)
+          assert.equal(await store.db.get(key), bytes)
+        }
+        return { conflictingOwnIndicesRefused: wrongIndices.length, originalRawPreserved: true }
       }],
     ]
     for (const [id, run] of cases) {
@@ -153,13 +185,13 @@ main().then(() => {
   const passed = groups.filter(group => group.status === 'PASS').length
   const failed = groups.filter(group => group.status === 'FAIL').length
   const unexecuted = ids.filter(id => !groups.some(group => group.id === id))
-  const success = passed === 5 && failed === 0 && unexecuted.length === 0 && cleanupErrors.length === 0 && handlesClosed === 2
+  const success = passed === ids.length && failed === 0 && unexecuted.length === 0 && cleanupErrors.length === 0 && handlesClosed === 2
   process.stdout.write(JSON.stringify({
     node: process.version, platform: process.platform, arch: process.arch,
     emittedModule: process.argv[2], fixtureRoot, groups, passed, failed, skipped: 0, unexecuted,
     storeSessions: 1, storeCloseCalls, handlesClosed, cleanupErrors, nativeLoad,
     fixtures: inventory(fixtureRoot), success,
-    limits: 'Basic parsed-container shape only; ordinary reads use actual provider, one restored per-instance rejection seam. No deep schema, authentication, custody, durability or full-app qualification.',
+    limits: 'Point-read container and own-index binding. Real provider reads and one restored per-instance rejection seam. No deep schema, authentication, custody, durability or full-app qualification.',
   }, null, 2) + '\n')
   process.exitCode = success ? 0 : 1
 }).catch(error => {

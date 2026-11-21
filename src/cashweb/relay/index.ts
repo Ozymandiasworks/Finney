@@ -68,6 +68,7 @@ type ReceiptWalletEffects = {
 
 type ReceiptContext = {
   wallet: RelayClient['wallet']
+  storage: Wallet['storage'] | undefined
   identityPrivateKey: Wallet['identityPrivKey']
   messageStore: MessageStore
   payloadConstructor: PayloadConstructor
@@ -1465,6 +1466,7 @@ export class RelayClient extends ReadOnlyRelayClient {
 
     return {
       wallet,
+      storage,
       identityPrivateKey,
       messageStore,
       payloadConstructor,
@@ -1503,6 +1505,7 @@ export class RelayClient extends ReadOnlyRelayClient {
         parsedMessage,
         receivedTime,
         context,
+        'save-bound',
       )
       if (!prepared || !isCurrent()) {
         return null
@@ -1546,6 +1549,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     preParsedMessage: ParsedMessage,
     receivedTime: number,
     context: ReceiptContext,
+    mode: 'save-bound' | 'direct' = 'direct',
   ): Promise<PreparedReceipt | null> {
     const {
       wallet,
@@ -1831,21 +1835,124 @@ export class RelayClient extends ReadOnlyRelayClient {
       incoming: validatedUtxos,
       spentUtxoIds,
     }
-    if (
-      !isCurrent() ||
-      !this.putReceivedOutputs(wallet, effects.incoming, isCurrent)
-    ) {
-      return null
-    }
-    for (const utxoId of effects.spentUtxoIds) {
-      if (!isCurrent()) {
+    if (mode === 'save-bound') {
+      if (
+        (effects.incoming.length || effects.spentUtxoIds.length) &&
+        !(await this.settleReceiptWalletEffects(context, effects))
+      ) {
         return null
       }
-      await wallet.deleteUtxo(utxoId)
+    } else {
+      if (
+        !isCurrent() ||
+        !this.putReceivedOutputs(wallet, effects.incoming, isCurrent)
+      ) {
+        return null
+      }
+      for (const utxoId of effects.spentUtxoIds) {
+        if (!isCurrent()) {
+          return null
+        }
+        await wallet.deleteUtxo(utxoId)
+      }
     }
     return isCurrent()
       ? { finalizedMessage: finalizeMessage(), receivedStampPositions }
       : null
+  }
+
+  private async settleReceiptWalletEffects(
+    { storage, isCurrent }: ReceiptContext,
+    { incoming, spentUtxoIds }: ReceiptWalletEffects,
+  ): Promise<boolean> {
+    if (!isCurrent()) {
+      return false
+    }
+    const spentIds = [...new Set(spentUtxoIds)]
+    assert(storage, 'Wallet storage unavailable for receipt')
+    const settleReceivedOutputs = storage.settleReceivedOutputs
+    const deleteByIdWithReceipt = storage.deleteByIdWithReceipt
+    assert(
+      !incoming.length || typeof settleReceivedOutputs === 'function',
+      'Wallet receipt output settlement is unavailable',
+    )
+    assert(
+      !spentIds.length || typeof deleteByIdWithReceipt === 'function',
+      'Wallet receipt delete settlement is unavailable',
+    )
+    const spent = spentIds.map(id => {
+      const row = storage.getById(id)
+      return { id, row, snapshot: row && { ...row } }
+    })
+
+    if (!isCurrent()) {
+      return false
+    }
+    if (incoming.length && settleReceivedOutputs) {
+      const outcome = await settleReceivedOutputs.call(
+        storage,
+        incoming.map(({ utxo }) => utxo),
+        isCurrent,
+      )
+      if (outcome === 'superseded') {
+        return false
+      }
+      assert(
+        outcome === 'settled',
+        'Wallet receipt outputs did not settle: ' + outcome,
+      )
+    }
+
+    if (deleteByIdWithReceipt) {
+      for (const { id, row, snapshot } of spent) {
+        if (!isCurrent()) {
+          return false
+        }
+        const stored = storage.getById(id)
+        assert(
+          stored === row &&
+            (!stored ||
+              (snapshot &&
+                calcUtxoId(stored) === id &&
+                stored.txId === snapshot.txId &&
+                stored.outputIndex === snapshot.outputIndex &&
+                stored.address === snapshot.address &&
+                stored.satoshis === snapshot.satoshis &&
+                stored.type === snapshot.type &&
+                stored.frozen === snapshot.frozen &&
+                stored.privKey === snapshot.privKey)),
+          'Wallet receipt spent row changed',
+        )
+        if (!isCurrent()) {
+          return false
+        }
+        const admission = deleteByIdWithReceipt.call(storage, id)
+        const settlement = admission?.settlement
+        const projectionFailed = admission?.projectionFailed
+        assert(
+          settlement && typeof settlement.then === 'function',
+          'Wallet receipt delete has no settlement',
+        )
+        try {
+          await settlement
+        } catch (cause) {
+          if (projectionFailed === true) {
+            const failure = new Error(
+              'Wallet receipt delete and projection failed',
+            ) as Error & { cause: unknown; projectionFailed: true }
+            failure.cause = cause
+            failure.projectionFailed = true
+            throw failure
+          }
+          throw cause
+        }
+        assert(
+          projectionFailed === false,
+          'Wallet receipt delete projection failed',
+        )
+      }
+    }
+    return isCurrent()
   }
 
   private putReceivedOutputs(

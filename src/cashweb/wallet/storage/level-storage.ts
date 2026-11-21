@@ -1,11 +1,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import level, { LevelDB, LevelDBBatchOperation } from 'level'
 import { join } from 'path'
-import { PrivateKey } from 'bitcore-lib-xec'
+import { Address, PrivateKey } from 'bitcore-lib-xec'
 
 import {
   OrdinaryScriptDelta,
   OrdinaryScriptRefresh,
+  ReceivedOutputSettlement,
   UtxoDeleteAdmission,
   UtxoStore,
 } from './storage'
@@ -129,6 +130,114 @@ async function readScriptReservation(db: LevelDB, id: UtxoId, address: string) {
     throw new Error('Invalid stored ordinary script outpoint')
   }
   return row.frozen === true
+}
+
+type ReceiptRow = { row: Utxo; publicKey: Buffer }
+type ReceiptWrite = ReceiptRow & { value: string }
+type ReceiptTarget = {
+  id: UtxoId
+  expected: ReceiptWrite
+  cached: Utxo | undefined
+  cachedSnapshot: ReceiptRow | undefined
+}
+
+function snapshotReceiptRow(value: unknown): ReceiptRow {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid wallet receipt outpoint')
+  }
+  const { txId, outputIndex, address, satoshis, type, frozen, privKey } =
+    value as Record<string, unknown>
+  if (
+    typeof txId !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(txId) ||
+    typeof outputIndex !== 'number' ||
+    !Number.isInteger(outputIndex) ||
+    outputIndex < 0 ||
+    outputIndex > 0xffffffff ||
+    typeof address !== 'string' ||
+    !address ||
+    typeof satoshis !== 'number' ||
+    !Number.isSafeInteger(satoshis) ||
+    satoshis < 0 ||
+    typeof type !== 'string' ||
+    !type ||
+    (frozen !== undefined && typeof frozen !== 'boolean')
+  ) {
+    throw new Error('Invalid wallet receipt outpoint')
+  }
+  try {
+    const key = snapshotPrivateKey(privKey)
+    const expectedAddress = new Address(address)
+    const publicKey = key.toPublicKey().toBuffer()
+    if (
+      !key
+        .toAddress(expectedAddress.network.name)
+        .toBuffer()
+        .equals(expectedAddress.toBuffer())
+    ) {
+      throw new Error()
+    }
+    return {
+      row: { txId, outputIndex, address, satoshis, type, frozen, privKey: key },
+      publicKey,
+    }
+  } catch {
+    throw new Error('Invalid wallet receipt outpoint binding')
+  }
+}
+
+function sameReceiptOutput(left: ReceiptRow, right: ReceiptRow): boolean {
+  const a = left.row
+  const b = right.row
+  return (
+    a.txId === b.txId &&
+    a.outputIndex === b.outputIndex &&
+    a.address === b.address &&
+    a.satoshis === b.satoshis &&
+    a.type === b.type &&
+    left.publicKey.equals(right.publicKey)
+  )
+}
+
+function snapshotCachedReceiptRow(row: Utxo | undefined): ReceiptRow | undefined {
+  if (row !== undefined) {
+    try {
+      return snapshotReceiptRow(row)
+    } catch {
+      return undefined
+    }
+  }
+}
+
+async function readReceiptRow(
+  db: LevelDB,
+  id: UtxoId,
+): Promise<ReceiptRow | undefined> {
+  let value: string
+  try {
+    value = await db.get(id)
+  } catch (error) {
+    if (
+      error !== null &&
+      typeof error === 'object' &&
+      'type' in error &&
+      (error as { type: unknown }).type === 'NotFoundError'
+    ) {
+      return undefined
+    }
+    throw error
+  }
+
+  try {
+    const snapshot = snapshotReceiptRow(JSON.parse(value))
+    if (calcUtxoId(snapshot.row) !== id) {
+      throw new Error()
+    }
+    return snapshot
+  } catch {
+    // Parse/decoder exceptions may contain the record text.
+    throw new Error('Invalid stored wallet receipt outpoint')
+  }
 }
 
 export class LevelUtxoStore implements UtxoStore {
@@ -493,6 +602,209 @@ export class LevelUtxoStore implements UtxoStore {
       } catch (error) {
         return this.observe(Promise.reject(error))
       }
+    }
+  }
+
+  settleReceivedOutputs(
+    outputs: readonly Utxo[],
+    isWalletCurrent: () => boolean,
+    publish?: (delta: OrdinaryScriptDelta) => void,
+  ): Promise<ReceivedOutputSettlement> {
+    try {
+      const candidates = new Map<UtxoId, ReceiptWrite>()
+      for (const output of outputs) {
+        const snapshot = snapshotReceiptRow(output)
+        const { row } = snapshot
+        const id = calcUtxoId(row)
+        if (
+          !/^[0-9a-f]{64}$/.test(row.txId) ||
+          row.satoshis <= 0 ||
+          (row.type !== 'stamp' && row.type !== 'stealth') ||
+          row.frozen === true ||
+          candidates.has(id)
+        ) {
+          throw new Error('Invalid received wallet output')
+        }
+        const value = JSON.stringify(row)
+        if (typeof value !== 'string') {
+          throw new Error('Unable to serialize received wallet output')
+        }
+        candidates.set(id, { ...snapshot, value })
+      }
+      if (!isWalletCurrent()) {
+        return Promise.resolve('superseded')
+      }
+      this.assertMutationAdmission()
+      const db = this.db
+      const cache = this.cache
+      const tombstones = this.deletedUtxos
+      const sameStore = () =>
+        this.openedDb === db &&
+        this.cache === cache &&
+        this.deletedUtxos === tombstones
+      const isCurrent = () =>
+        isWalletCurrent() &&
+        sameStore() &&
+        !this.opening &&
+        !this.loading &&
+        !this.closing
+      let outcome: ReceivedOutputSettlement = 'superseded'
+      const operation = this.enqueue('receipt outputs', async () => {
+        if (!isCurrent()) {
+          return
+        }
+        this.assertMutationAdmission()
+
+        const targets: ReceiptTarget[] = []
+        for (const [id, expected] of candidates) {
+          const cached = cache.get(id)
+          targets.push({
+            id,
+            expected,
+            cached,
+            cachedSnapshot: snapshotCachedReceiptRow(cached),
+          })
+        }
+        const blockedTarget = ({
+          id,
+          cached,
+          cachedSnapshot,
+        }: ReceiptTarget): ReceivedOutputSettlement | undefined => {
+          if (!isCurrent()) {
+            return 'superseded'
+          }
+          if (tombstones.has(id)) {
+            return 'tombstoned'
+          }
+          const current = cache.get(id)
+          if (current !== cached) {
+            return 'tracked-unconfirmed'
+          }
+          if (current !== undefined) {
+            const snapshot = snapshotCachedReceiptRow(current)
+            if (
+              !snapshot ||
+              !cachedSnapshot ||
+              !sameReceiptOutput(snapshot, cachedSnapshot) ||
+              snapshot.row.frozen !== cachedSnapshot.row.frozen
+            ) {
+              return 'tracked-unconfirmed'
+            }
+          }
+          if (!isCurrent()) {
+            return 'superseded'
+          }
+          if (tombstones.has(id)) {
+            return 'tombstoned'
+          }
+          if (cache.get(id) !== cached) {
+            return 'tracked-unconfirmed'
+          }
+        }
+
+        const firstBlockedTarget = () => {
+          for (const target of targets) {
+            const blocked = blockedTarget(target)
+            if (blocked) {
+              return blocked
+            }
+          }
+        }
+
+        const additions: { id: UtxoId; output: ReceiptWrite }[] = []
+        for (const target of targets) {
+          const before = blockedTarget(target)
+          if (before) {
+            outcome = before
+            return
+          }
+          const persisted = await readReceiptRow(db, target.id)
+          const after = blockedTarget(target)
+          if (after) {
+            outcome = after
+            return
+          }
+          if (!persisted) {
+            if (target.cached !== undefined) {
+              outcome = 'tracked-unconfirmed'
+              return
+            }
+            additions.push({ id: target.id, output: target.expected })
+          } else if (!sameReceiptOutput(persisted, target.expected)) {
+            outcome = 'conflict'
+            return
+          } else if (
+            target.cachedSnapshot
+              ? !sameReceiptOutput(persisted, target.cachedSnapshot) ||
+                persisted.row.frozen !== target.cachedSnapshot.row.frozen
+              : persisted.row.frozen !== true
+          ) {
+            outcome = 'tracked-unconfirmed'
+            return
+          }
+        }
+
+        const writes: LevelDBBatchOperation[] = additions.map(({ id, output }) => ({
+          type: 'put',
+          key: id,
+          value: output.value,
+        }))
+        const beforeWrite = firstBlockedTarget()
+        if (beforeWrite || !isCurrent()) {
+          outcome = beforeWrite ?? 'superseded'
+          return
+        }
+        if (writes.length === 0) {
+          outcome = 'settled'
+          return
+        }
+
+        const settlement = db.batch(writes)
+        try {
+          if (sameStore()) {
+            this.eagerMutationRevision = Symbol()
+          }
+          const afterAdmission = firstBlockedTarget()
+          if (afterAdmission) {
+            outcome = afterAdmission
+          } else {
+            for (const { id, output } of additions) {
+              cache.set(id, output.row)
+            }
+            publish?.({
+              added: additions.map(({ id, output }) => ({
+                id,
+                satoshis: output.row.satoshis,
+              })),
+              removed: [],
+            })
+            outcome = 'settled'
+          }
+        } catch (projectionError) {
+          try {
+            await settlement
+          } catch (cause) {
+            const failure = new Error(
+              'Wallet receipt write and projection failed',
+            ) as CausedFailure & { projectionError: unknown }
+            failure.cause = cause
+            failure.projectionError = projectionError
+            throw failure
+          }
+          const failure = new Error(
+            'Wallet receipt projection failed',
+          ) as CausedFailure
+          failure.cause = projectionError
+          throw failure
+        }
+        await settlement
+        if (!isCurrent()) {
+          outcome = 'superseded'
+        }
+      })
+      return this.observe(operation.then(() => outcome))
+    } catch (error) {
+      return this.observe(Promise.reject(error))
     }
   }
 

@@ -87,6 +87,11 @@ async function getWalletClient() {
         wallet.$patch(state => projectOrdinaryScriptDelta(state, delta))
       })
     },
+    settleReceivedOutputs(outputs, isWalletCurrent) {
+      return utxoStore.settleReceivedOutputs(outputs, isWalletCurrent, delta => {
+        wallet.$patch(state => projectOrdinaryScriptDelta(state, delta))
+      })
+    },
     getById(id: UtxoId) {
       return utxoStore.getById(id)
     },

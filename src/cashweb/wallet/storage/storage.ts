@@ -64,7 +64,18 @@ export interface UtxoDeleteAdmission {
   readonly projectionFailed: boolean
 }
 
+export type ReceivedOutputSettlement =
+  | 'settled'
+  | 'superseded'
+  | 'tombstoned'
+  | 'tracked-unconfirmed'
+  | 'conflict'
+
 export interface UtxoStore {
+  settleReceivedOutputs?(
+    outputs: readonly Utxo[],
+    isWalletCurrent: () => boolean,
+  ): Promise<ReceivedOutputSettlement>
   prepareOrdinaryScriptRefresh?(address: string): OrdinaryScriptRefresh
   getById(id: UtxoId): Utxo | undefined
   deleteById(id: UtxoId): void

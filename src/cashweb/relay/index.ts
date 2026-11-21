@@ -517,6 +517,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     const wallet = this.wallet
     assert(wallet, 'Wallet not available while restoring received stamps')
     const storage = wallet.storage
+    const messageStore = this.messageStore
     const walletBinding = this.stampRestorationWalletBinding
     const restorationBinding = wallet.stampRestorationBinding
     const inputs: StampRestorationInputs = {
@@ -524,7 +525,9 @@ export class RelayClient extends ReadOnlyRelayClient {
       identityPrivateKey: wallet.identityPrivKey,
       chronikClient: wallet.chronikClient,
     }
+    const hasCurrentMessageStore = () => this.messageStore === messageStore
     const hasCurrentIdentity = () =>
+      hasCurrentMessageStore() &&
       this.wallet === wallet &&
       this.stampRestorationWalletBinding === walletBinding &&
       wallet.storage === storage &&
@@ -534,14 +537,32 @@ export class RelayClient extends ReadOnlyRelayClient {
       hasCurrentIdentity() && wallet.chronikClient === inputs.chronikClient
 
     const frozenIds = new Set<string>()
-    for await (const outpoint of await storage.frozenUtxosIter()) {
+    const frozenIterator = await storage.frozenUtxosIter()
+    if (!hasCurrentMessageStore()) {
+      await frozenIterator.return?.()
+      return 0
+    }
+    for await (const outpoint of frozenIterator) {
+      if (!hasCurrentMessageStore()) {
+        return 0
+      }
       frozenIds.add(calcUtxoId(outpoint))
     }
 
-    const messageIterator = await this.messageStore.getIterator()
+    if (!hasCurrentMessageStore()) {
+      return 0
+    }
+    const messageIterator = await messageStore.getIterator()
+    if (!hasCurrentMessageStore()) {
+      await messageIterator.return?.()
+      return 0
+    }
     let restored = 0
 
     restoreMessages: for await (const messageWrapper of messageIterator) {
+      if (!hasCurrentMessageStore()) {
+        break
+      }
       if (!messageWrapper?.message || messageWrapper.message.outbound) {
         continue
       }
@@ -614,6 +635,10 @@ export class RelayClient extends ReadOnlyRelayClient {
         } catch (err) {
           console.error('Unable to resolve received stamp against Chronik', err)
         }
+      }
+      // The final outpoint may have failed or skipped while the store changed.
+      if (!hasCurrentMessageStore()) {
+        break
       }
     }
 

@@ -880,7 +880,15 @@ export class RelayClient extends ReadOnlyRelayClient {
     return { txid, stampUtxoIds }
   }
 
-  async deleteMessage(digest: string) {
+  deleteMessage(digest: string) {
+    return this.deleteMessageWithOwner(digest)
+  }
+
+  private async deleteMessageWithOwner(
+    digest: string,
+    assertOwnerCurrent?: () => void,
+  ) {
+    assertOwnerCurrent?.()
     assert(
       typeof digest === 'string',
       'message digest was not a string in deleteMessage',
@@ -897,6 +905,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     const relayNetwork = this.networkName
     const token = this.token
     const assertCurrent = () => {
+      assertOwnerCurrent?.()
       assert(
         this.wallet === wallet &&
           this.stampRestorationWalletBinding === walletBinding &&
@@ -918,6 +927,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     // Send utxos to a change address
     const randomChangeIdx = (wallet.changeKeys.length * Math.random()) << 0
     const changeKey = wallet.changeKeys[randomChangeIdx]
+    assertOwnerCurrent?.()
     await wallet.forwardUTXOsToPubkey({
       utxos: message.message.outpoints,
       pubkey: changeKey.privKey.toPublicKey(),
@@ -926,6 +936,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     const address = wallet.myAddress
     assert(address, 'Missing address? Wallet not loaded.')
     const url = `${relayUrl}/messages/${this.toAPIAddress(address)}`
+    assertOwnerCurrent?.()
     await axios({
       method: 'delete',
       url,
@@ -2098,29 +2109,78 @@ export class RelayClient extends ReadOnlyRelayClient {
   async wipeWallet(
     messageDeleter: (args: { address: string; payloadDigest: string }) => void,
   ) {
-    const messageIterator = await this.messageStore.getIterator()
+    const {
+      wallet,
+      messageStore,
+      url,
+      networkName,
+      token,
+      stampRestorationWalletBinding,
+      stampProofAuthBinding,
+    } = this
+    const storage = wallet?.storage
+    const walletNetwork = wallet?.networkName
+    const restorationBinding = wallet?.stampRestorationBinding
+    let current = true
+    const isCurrent = () => {
+      current =
+        current &&
+        this.wallet === wallet &&
+        this.stampRestorationWalletBinding === stampRestorationWalletBinding &&
+        this.stampProofAuthBinding === stampProofAuthBinding &&
+        wallet?.storage === storage &&
+        wallet?.networkName === walletNetwork &&
+        wallet?.stampRestorationBinding === restorationBinding &&
+        this.messageStore === messageStore &&
+        this.url === url &&
+        this.networkName === networkName &&
+        this.token === token
+      return current
+    }
+    const assertCurrent = () => {
+      if (!isCurrent()) {
+        throw new Error(
+          'Wipe stopped because the wallet or relay context changed. Some messages may already have been deleted.',
+        )
+      }
+    }
+
+    const messageIterator = await messageStore.getIterator()
+    if (!isCurrent()) {
+      await messageIterator.return?.()
+      assertCurrent()
+    }
+
     // Todo, this rehydrate stuff is common to receiveMessage
     let messages: MessageWrapper[] = []
     const deleteMessage = async (messageWrapper: MessageWrapper) => {
+      assertCurrent()
       const { index, copartyAddress } = messageWrapper
       try {
         console.log('remote deleting message', index)
-        await this.deleteMessage(messageWrapper.index)
+        assertCurrent()
+        await this.deleteMessageWithOwner(index, assertCurrent)
 
+        assertCurrent()
         console.log('deleting message', index)
+        assertCurrent()
         messageDeleter({ address: copartyAddress, payloadDigest: index })
+        assertCurrent()
       } catch (err) {
+        assertCurrent()
         console.log(err)
       }
     }
 
     for await (const messageWrapper of messageIterator) {
+      assertCurrent()
       if (!messageWrapper.message) {
         continue
       }
       messages.push(messageWrapper)
       if ((messages.length + 1) % 500 === 0) {
         await pAll(messages, deleteMessage, 20)
+        assertCurrent()
         messages = []
         // Allow other parts of the GUI/App to process
         await new Promise<void>(resolve => {
@@ -2128,9 +2188,12 @@ export class RelayClient extends ReadOnlyRelayClient {
             resolve()
           }, 0)
         })
+        assertCurrent()
       }
     }
+    assertCurrent()
     await pAll(messages, deleteMessage, 20)
+    assertCurrent()
   }
 }
 

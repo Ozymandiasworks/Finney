@@ -66,6 +66,21 @@ type ReceiptWalletEffects = {
   spentUtxoIds: readonly string[]
 }
 
+type ReceiptContext = {
+  wallet: RelayClient['wallet']
+  identityPrivateKey: Wallet['identityPrivKey']
+  messageStore: MessageStore
+  payloadConstructor: PayloadConstructor
+  networkName: string
+  displayNetwork: string
+  isCurrent: () => boolean
+}
+
+type ReceivingMessage = {
+  isCurrent: ReceiptContext['isCurrent']
+  result: Promise<ReceivedMessageWrapper | null>
+}
+
 type StampRestorationInputs = {
   wallet: Wallet
   identityPrivateKey: Wallet['identityPrivKey']
@@ -157,6 +172,13 @@ function groupAnnotatedStamps(
     groups.push({ transactionOrdinal, outputs })
   }
   return groups.sort((a, b) => a.transactionOrdinal - b.transactionOrdinal)
+}
+
+class StaleRelayRefreshError extends Error {
+  constructor() {
+    super('Relay refresh context changed')
+    this.name = 'StaleRelayRefreshError'
+  }
 }
 
 class StaleStampProofResultError extends Error {
@@ -289,10 +311,7 @@ export class RelayClient extends ReadOnlyRelayClient {
   token?: string
   private stampRestorationWalletBinding = Symbol()
   private stampProofAuthBinding = Symbol()
-  private readonly receivingMessages = new Map<
-    string,
-    Promise<ReceivedMessageWrapper | null>
-  >()
+  private readonly receivingMessages = new Map<string, ReceivingMessage>()
 
   constructor(
     url: string,
@@ -625,9 +644,10 @@ export class RelayClient extends ReadOnlyRelayClient {
     socket.onmessage = event => {
       const buffer = event.data as ArrayBuffer
       const message = Message.deserializeBinary(new Uint8Array(buffer))
-      this.receiveAndSaveMessage(message)
+      const context = this.captureReceiptContext()
+      this.receiveAndSaveMessage(message, context)
         .then(finalizedMessage => {
-          if (!finalizedMessage) {
+          if (!finalizedMessage || !context.isCurrent()) {
             // We didn't get a valid message, or we already processed it before
             return
           }
@@ -1367,7 +1387,12 @@ export class RelayClient extends ReadOnlyRelayClient {
   }
 
   receiveSelfSend({ payload }: { payload: Payload }) {
-    assert(this.wallet, 'wallet unset while handing receiveSelfSend')
+    this.applySelfSend(payload, this.captureReceiptContext())
+  }
+
+  private applySelfSend(payload: Payload, context: ReceiptContext) {
+    const { wallet, isCurrent } = context
+    assert(wallet, 'wallet unset while handing receiveSelfSend')
     // Decode entries
     const entriesList = payload.getEntriesList()
 
@@ -1391,7 +1416,10 @@ export class RelayClient extends ReadOnlyRelayClient {
             txId: input.prevTxId.toString('hex'),
             outputIndex: input.outputIndex,
           })
-          this.wallet.deleteUtxo(utxoId)
+          if (!isCurrent()) {
+            return
+          }
+          wallet.deleteUtxo(utxoId)
         }
 
         continue
@@ -1399,39 +1427,103 @@ export class RelayClient extends ReadOnlyRelayClient {
     }
   }
 
-  private async receiveAndSaveMessage(rawMessage: Message) {
+  private captureReceiptContext(): ReceiptContext {
+    const {
+      wallet,
+      messageStore,
+      payloadConstructor,
+      networkName,
+      displayNetwork,
+      events,
+      url,
+      token,
+    } = this
+    const { stampRestorationWalletBinding, stampProofAuthBinding } = this
+    const identityPrivateKey = wallet?.identityPrivKey
+    const walletBinding = wallet?.stampRestorationBinding
+    const storage = wallet?.storage
+    const chronikClient = wallet?.chronikClient
+    const walletNetwork = wallet?.networkName
+    const derivationNetwork = payloadConstructor.networkName
+    const isCurrent = () =>
+      this.wallet === wallet &&
+      this.stampRestorationWalletBinding === stampRestorationWalletBinding &&
+      this.stampProofAuthBinding === stampProofAuthBinding &&
+      this.messageStore === messageStore &&
+      this.payloadConstructor === payloadConstructor &&
+      payloadConstructor.networkName === derivationNetwork &&
+      this.networkName === networkName &&
+      this.displayNetwork === displayNetwork &&
+      this.events === events &&
+      this.url === url &&
+      this.token === token &&
+      wallet?.identityPrivKey === identityPrivateKey &&
+      wallet?.stampRestorationBinding === walletBinding &&
+      wallet?.storage === storage &&
+      wallet?.chronikClient === chronikClient &&
+      wallet?.networkName === walletNetwork
+
+    return {
+      wallet,
+      identityPrivateKey,
+      messageStore,
+      payloadConstructor,
+      networkName,
+      displayNetwork,
+      isCurrent,
+    }
+  }
+
+  private async receiveAndSaveMessage(
+    rawMessage: Message,
+    context = this.captureReceiptContext(),
+  ): Promise<ReceivedMessageWrapper | null> {
+    const { displayNetwork, messageStore, isCurrent } = context
+    if (!isCurrent()) {
+      return null
+    }
     const receivedTime = Date.now()
-    const parsedMessage = messageMixin(this.displayNetwork, rawMessage).parse()
+    const parsedMessage = messageMixin(displayNetwork, rawMessage).parse()
     const digest = Buffer.from(parsedMessage.payloadDigest).toString('hex')
     let receiving = this.receivingMessages.get(digest)
     while (receiving) {
-      if (await receiving) {
+      // Wait for the old slot to drain without using its result under a new context.
+      const sameContext = receiving.isCurrent()
+      const finalized = sameContext
+        ? await receiving.result
+        : await receiving.result.then(() => null, () => null)
+      if (!isCurrent() || (finalized && receiving.isCurrent())) {
         return null
       }
       receiving = this.receivingMessages.get(digest)
     }
 
-    const operation = Promise.resolve().then(async () => {
+    const result = Promise.resolve().then(async () => {
       const prepared = await this.receiveParsedMessage(
         parsedMessage,
         receivedTime,
+        context,
       )
-      if (!prepared) {
+      if (!prepared || !isCurrent()) {
         return null
       }
       const { finalizedMessage, receivedStampPositions } = prepared
-      await this.messageStore.saveMessage(
+      await messageStore.saveMessage(
         receivedStampPositions.length > 0
           ? { ...finalizedMessage, receivedStampPositions }
           : finalizedMessage,
       )
-      return finalizedMessage
+      return isCurrent() ? finalizedMessage : null
     })
+    const operation = { isCurrent, result }
     this.receivingMessages.set(digest, operation)
     try {
-      return await operation
+      const finalized = await result
+      return isCurrent() ? finalized : null
     } finally {
-      this.receivingMessages.delete(digest)
+      if (this.receivingMessages.get(digest) === operation) {
+        this.receivingMessages.delete(digest)
+      }
     }
   }
 
@@ -1439,31 +1531,48 @@ export class RelayClient extends ReadOnlyRelayClient {
     rawMessage: Message,
     receivedTime = Date.now(),
   ): Promise<ReceivedMessageWrapper | null> {
-    const parsedMessage = messageMixin(this.displayNetwork, rawMessage).parse()
-    const prepared = await this.receiveParsedMessage(parsedMessage, receivedTime)
-    return prepared?.finalizedMessage ?? null
+    const context = this.captureReceiptContext()
+    const { displayNetwork, isCurrent } = context
+    const parsedMessage = messageMixin(displayNetwork, rawMessage).parse()
+    const prepared = await this.receiveParsedMessage(
+      parsedMessage,
+      receivedTime,
+      context,
+    )
+    return isCurrent() ? prepared?.finalizedMessage ?? null : null
   }
 
   private async receiveParsedMessage(
     preParsedMessage: ParsedMessage,
     receivedTime: number,
+    context: ReceiptContext,
   ): Promise<PreparedReceipt | null> {
+    const {
+      wallet,
+      messageStore,
+      identityPrivateKey,
+      payloadConstructor,
+      networkName,
+      displayNetwork,
+      isCurrent,
+    } = context
+    if (!isCurrent()) {
+      return null
+    }
     const senderAddress = preParsedMessage.sourcePublicKey
-      .toAddress(this.displayNetwork)
+      .toAddress(displayNetwork)
       .toCashAddress() // TODO: Make generic
-    const wallet = this.wallet
     assert(wallet, 'Wallet not available when trying to receive message')
     const myAddress = wallet.myAddress?.toCashAddress()
     assert(myAddress, 'Address or wallet not set')
     const outbound = senderAddress === myAddress
     const serverTime = preParsedMessage.receivedTime
     const destinationAddress = preParsedMessage.destinationPublicKey
-      .toAddress(this.displayNetwork)
+      .toAddress(displayNetwork)
       .toCashAddress()
     if (!outbound && destinationAddress !== myAddress) {
       return null
     }
-    const identityPrivateKey = wallet.identityPrivKey
     assert(identityPrivateKey, 'No identity privkey set')
 
     // if this client sent the message, we already have the data and don't need to process it or get the payload again
@@ -1473,7 +1582,10 @@ export class RelayClient extends ReadOnlyRelayClient {
           ('00' + x.toString(16)).slice(-2),
         )
         .join('')
-      const message = await this.messageStore.getMessage(payloadDigestHex)
+      const message = await messageStore.getMessage(payloadDigestHex)
+      if (!isCurrent()) {
+        return null
+      }
       if (message) {
         console.log('Already have message', payloadDigestHex)
         // TODO: We really should handle unfreezing UTXOs here via a callback in the future.
@@ -1506,6 +1618,9 @@ export class RelayClient extends ReadOnlyRelayClient {
       preParsedMessage.payloadDigest,
       preParsedMessage.payload,
     )
+    if (!isCurrent()) {
+      return null
+    }
 
     // If we had to fetch the payload, let's actually use it!
     preParsedMessage.payload = rawCipherPayload
@@ -1536,7 +1651,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     }
     const payload = Payload.deserializeBinary(rawPayload)
     if (outbound && myAddress === destinationAddress) {
-      this.receiveSelfSend({ payload })
+      this.applySelfSend(payload, context)
       return null
     }
 
@@ -1548,7 +1663,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     const walletUtxos: Utxo[] = []
     const spentUtxoIds: string[] = []
 
-    const stampRootHDPrivKey = this.payloadConstructor
+    const stampRootHDPrivKey = payloadConstructor
       .constructStampHDPrivateKey(payloadDigest, identityPrivateKey)
       .deriveChild(44)
       .deriveChild(145)
@@ -1582,7 +1697,7 @@ export class RelayClient extends ReadOnlyRelayClient {
         if (!Number.isSafeInteger(satoshis) || satoshis <= 0) {
           return null
         }
-        const address = output.script.toAddress(this.networkName)
+        const address = output.script.toAddress(networkName)
 
         // Also note, we should use an HD key here.
         const outputPrivKey = stampTxHDPrivKey.deriveChild(j).privateKey
@@ -1592,7 +1707,7 @@ export class RelayClient extends ReadOnlyRelayClient {
         // Also, ensure the point is compressed first before calculating the address so the hash is deterministic
         const computedAddress = new PublicKey(
           crypto.Point.pointToCompressed(outputPrivKey.toPublicKey().point),
-        ).toAddress(this.networkName)
+        ).toAddress(networkName)
         if (
           !outbound &&
           !address.toBuffer().equals(computedAddress.toBuffer())
@@ -1629,13 +1744,13 @@ export class RelayClient extends ReadOnlyRelayClient {
     for (const entry of entriesList) {
       const entryData = await decodeEntry(entry, outbound, {
         constructHDStealthPrivateKey: (publicKey: PublicKey) =>
-          this.payloadConstructor.constructHDStealthPrivateKey(
+          payloadConstructor.constructHDStealthPrivateKey(
             publicKey,
             identityPrivateKey,
           ),
-        networkName: this.networkName,
+        networkName,
       })
-      if (entryData == null) {
+      if (entryData == null || !isCurrent()) {
         return null
       }
       const [messageItem, entryOutpoints, entryWalletUtxos] = entryData
@@ -1653,8 +1768,11 @@ export class RelayClient extends ReadOnlyRelayClient {
           return null
         }
         outputIds.add(outputId)
+        if (!isCurrent()) {
+          return null
+        }
         const validated = await this.validateReceivedOutput(walletUtxo)
-        if (!validated) {
+        if (!validated || !isCurrent()) {
           return null
         }
         validatedUtxos.push(validated)
@@ -1691,7 +1809,7 @@ export class RelayClient extends ReadOnlyRelayClient {
         ? parsedMessage.destinationPublicKey
         : parsedMessage.sourcePublicKey
       const copartyAddress = copartyPubKey
-        .toAddress(this.displayNetwork)
+        .toAddress(displayNetwork)
         .toCashAddress() // TODO: Make generic
       const payloadDigestHex = payloadDigest.toString('hex')
       const finalizedMessage = {
@@ -1713,18 +1831,27 @@ export class RelayClient extends ReadOnlyRelayClient {
       incoming: validatedUtxos,
       spentUtxoIds,
     }
-    if (!this.putReceivedOutputs(wallet, effects.incoming)) {
+    if (
+      !isCurrent() ||
+      !this.putReceivedOutputs(wallet, effects.incoming, isCurrent)
+    ) {
       return null
     }
     for (const utxoId of effects.spentUtxoIds) {
+      if (!isCurrent()) {
+        return null
+      }
       await wallet.deleteUtxo(utxoId)
     }
-    return { finalizedMessage: finalizeMessage(), receivedStampPositions }
+    return isCurrent()
+      ? { finalizedMessage: finalizeMessage(), receivedStampPositions }
+      : null
   }
 
   private putReceivedOutputs(
     wallet: Wallet,
     incoming: ReceiptWalletEffects['incoming'],
+    isCurrent: ReceiptContext['isCurrent'],
   ): boolean {
     const newUtxos: Utxo[] = []
     for (const { utxo } of incoming) {
@@ -1745,20 +1872,31 @@ export class RelayClient extends ReadOnlyRelayClient {
       }
     }
     for (const utxo of newUtxos) {
+      if (!isCurrent()) {
+        return false
+      }
       wallet.putUtxo(utxo)
     }
     return true
   }
 
   async refresh() {
-    const wallet = this.wallet
+    const context = this.captureReceiptContext()
+    const { wallet, messageStore, isCurrent } = context
+    const assertCurrent = () => {
+      if (!isCurrent()) {
+        throw new StaleRelayRefreshError()
+      }
+    }
     const myAddressStr = wallet?.myAddress
       ? this.toAPIAddress(wallet?.myAddress)
       : undefined
     assert(myAddressStr, 'Missing wallet or myaddress')
-    const lastReceived = await this.messageStore.mostRecentMessageTime()
+    const lastReceived = await messageStore.mostRecentMessageTime()
+    assertCurrent()
     console.log('refreshing', lastReceived, myAddressStr)
     const messagePage = await this.getMessages(myAddressStr, lastReceived)
+    assertCurrent()
     assert(messagePage, 'no messagePage available?')
     const messageList = messagePage.getMessagesList()
     console.log('processing messages')
@@ -1768,8 +1906,8 @@ export class RelayClient extends ReadOnlyRelayClient {
       await pAll(
         messageList.map((message, index) => ({ message, index })),
         async ({ message, index }) => {
-          const finalized = await this.receiveAndSaveMessage(message)
-          if (finalized) {
+          const finalized = await this.receiveAndSaveMessage(message, context)
+          if (finalized && isCurrent()) {
             finalizedMessages[index] = finalized
           }
         },
@@ -1779,6 +1917,7 @@ export class RelayClient extends ReadOnlyRelayClient {
       batchFailed = true
       console.error('Unable to deserialize message:', getErrorMessage(err))
     }
+    assertCurrent()
     const savedMessages = finalizedMessages.filter(Boolean)
     if (!batchFailed || savedMessages.length > 0) {
       try {
@@ -1787,10 +1926,12 @@ export class RelayClient extends ReadOnlyRelayClient {
         console.error('Unable to deserialize message:', getErrorMessage(err))
       }
     }
+    assertCurrent()
     // Sanity check after downloading in case relay server was ultimately out of sync with blockchain somehow.
-    void this.wallet?.updateAllOutpoints().catch(() => {
+    void wallet?.updateAllOutpoints().catch(() => {
       console.error('Unable to reconcile wallet outpoints after relay refresh')
     })
+    assertCurrent()
   }
 
   async updateProfile(

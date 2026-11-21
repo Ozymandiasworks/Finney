@@ -1,4 +1,8 @@
 import { MessageWrapper } from '../../types/messages'
+export function isRelayServerTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
 export class MessageResult implements IteratorYieldResult<MessageWrapper> {
   done: false
   value: MessageWrapper

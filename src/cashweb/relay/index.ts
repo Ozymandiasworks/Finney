@@ -33,7 +33,7 @@ import {
   PrivateKey,
   Script,
 } from 'bitcore-lib-xec'
-import { MessageStore } from './storage/storage'
+import { isRelayServerTime, MessageStore } from './storage/storage'
 import { Wallet } from '../wallet'
 import { Utxo } from '../types/utxo'
 import { defaultAcceptancePrice } from 'src/utils/constants'
@@ -1576,6 +1576,9 @@ export class RelayClient extends ReadOnlyRelayClient {
       .toCashAddress()
     if (!outbound && destinationAddress !== myAddress) {
       return null
+    }
+    if (!outbound && !isRelayServerTime(serverTime)) {
+      throw new Error('Invalid relay message server time')
     }
     assert(identityPrivateKey, 'No identity privkey set')
 

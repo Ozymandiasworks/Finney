@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { MessageStore } from './storage'
+import { isRelayServerTime, MessageStore } from './storage'
 import { MessageIterator } from './message-iterator'
 import { closeDatabases } from './close-databases'
 import { MessageWrapper } from 'src/cashweb/types/messages'
@@ -12,6 +12,20 @@ const metadataKeys = {
 }
 
 const currentSchemaVersion = 1
+
+// JSON.parse can round a fractional value to an integer or underflow to zero.
+function isExactJsonInteger(value: string): boolean {
+  const [coefficient, exponent = '0'] = String(value)
+    .trim()
+    .toLowerCase()
+    .split('e')
+  const [whole, fraction = ''] = coefficient.split('.')
+  const decimalPlaces = fraction.length - Number(exponent)
+  return (
+    decimalPlaces <= 0 ||
+    !/[1-9]/.test((whole + fraction).slice(-decimalPlaces))
+  )
+}
 
 export class LevelMessageStore implements MessageStore {
   private messageDbLocation: string
@@ -123,16 +137,19 @@ export class LevelMessageStore implements MessageStore {
 
   async saveMessage(messageWrapper: MessageWrapper): Promise<void> {
     const index = messageWrapper.index
-    const value = JSON.stringify(messageWrapper)
     const serverTime = messageWrapper.message.serverTime
     const outbound = messageWrapper.outbound || messageWrapper.message.outbound
+    if (!outbound && !isRelayServerTime(serverTime)) {
+      throw new Error('Invalid relay message server time')
+    }
+    const value = JSON.stringify(messageWrapper)
     return this.queueWrite(async () => {
       const operations: LevelDBBatchOperation[] = [
         { type: 'put', key: index, value },
       ]
       if (!outbound) {
         const lastServerTime = await this.readLastServerTime()
-        if (serverTime && serverTime > lastServerTime) {
+        if (serverTime > lastServerTime) {
           operations.push({
             type: 'put',
             key: metadataKeys.lastServerTime,
@@ -145,9 +162,12 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async mostRecentMessageTime(newLastServerTime?: number): Promise<number> {
+    if (newLastServerTime !== undefined && !isRelayServerTime(newLastServerTime)) {
+      throw new Error('Invalid relay cursor time')
+    }
     return this.queueWrite(async () => {
       const lastServerTime = await this.readLastServerTime()
-      if (newLastServerTime && newLastServerTime > lastServerTime) {
+      if (newLastServerTime !== undefined && newLastServerTime > lastServerTime) {
         await this.db.put(
           metadataKeys.lastServerTime,
           JSON.stringify(newLastServerTime),
@@ -159,15 +179,25 @@ export class LevelMessageStore implements MessageStore {
   }
 
   private async readLastServerTime(): Promise<number> {
+    let value: string
     try {
-      const value = await this.db.get(metadataKeys.lastServerTime)
-      return JSON.parse(value) || 0
+      value = await this.db.get(metadataKeys.lastServerTime)
     } catch (err: any) {
-      if (err.type === 'NotFoundError') {
+      if (err?.type === 'NotFoundError') {
         return 0
       }
       throw err
     }
+
+    try {
+      const cursor: unknown = JSON.parse(value)
+      if (isRelayServerTime(cursor) && isExactJsonInteger(value)) {
+        return cursor
+      }
+    } catch {
+      // Decoder errors may include the stored value.
+    }
+    throw new Error('Invalid stored relay cursor')
   }
 
   private async getSchemaVersion(): Promise<number> {

@@ -48,6 +48,7 @@ import type {
   MessageItem,
   MessageWrapper,
   P2PKHSendItem,
+  ReceivedStampPosition,
   ReplyItem,
   TextItem,
 } from '../types/messages'
@@ -69,6 +70,93 @@ type StampRestorationInputs = {
   wallet: Wallet
   identityPrivateKey: Wallet['identityPrivKey']
   chronikClient: Wallet['chronikClient']
+}
+
+type PreparedReceipt = {
+  finalizedMessage: ReceivedMessageWrapper
+  receivedStampPositions: ReceivedStampPosition[]
+}
+
+type ReceivedStampGroup = { transactionOrdinal: number; outputs: Utxo[] }
+
+function isStampOrdinal(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= 0x7fffffff
+  )
+}
+
+function groupAnnotatedStamps(
+  persistedStamps: Utxo[],
+  annotation: unknown,
+): ReceivedStampGroup[] | null {
+  if (!Array.isArray(annotation) || annotation.length !== persistedStamps.length) {
+    return null
+  }
+
+  const remaining = new Map<string, Utxo>()
+  for (const stamp of persistedStamps) {
+    if (
+      typeof stamp.txId !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(stamp.txId) ||
+      !Number.isInteger(stamp.outputIndex) ||
+      stamp.outputIndex < 0 ||
+      stamp.outputIndex > 0xffffffff
+    ) {
+      return null
+    }
+    remaining.set(calcUtxoId(stamp), stamp)
+  }
+  if (remaining.size !== persistedStamps.length) {
+    return null
+  }
+
+  const byOrdinal = new Map<number, { txId: string; outputs: Map<number, Utxo> }>()
+  for (const row of annotation) {
+    if (typeof row !== 'object' || row === null || Object.keys(row).length !== 3) {
+      return null
+    }
+    const { outpointId, transactionOrdinal, voutOrdinal } =
+      row as Partial<ReceivedStampPosition>
+    if (
+      typeof outpointId !== 'string' ||
+      !isStampOrdinal(transactionOrdinal) ||
+      !isStampOrdinal(voutOrdinal)
+    ) {
+      return null
+    }
+    const stamp = remaining.get(outpointId)
+    if (!stamp) {
+      return null
+    }
+    remaining.delete(outpointId)
+
+    let group = byOrdinal.get(transactionOrdinal)
+    if (!group) {
+      group = { txId: stamp.txId, outputs: new Map() }
+      byOrdinal.set(transactionOrdinal, group)
+    }
+    if (group.txId !== stamp.txId || group.outputs.has(voutOrdinal)) {
+      return null
+    }
+    group.outputs.set(voutOrdinal, stamp)
+  }
+
+  const groups: ReceivedStampGroup[] = []
+  for (const [transactionOrdinal, group] of byOrdinal) {
+    const outputs: Utxo[] = []
+    for (let voutOrdinal = 0; voutOrdinal < group.outputs.size; voutOrdinal++) {
+      const stamp = group.outputs.get(voutOrdinal)
+      if (!stamp) {
+        return null
+      }
+      outputs.push(stamp)
+    }
+    groups.push({ transactionOrdinal, outputs })
+  }
+  return groups.sort((a, b) => a.transactionOrdinal - b.transactionOrdinal)
 }
 
 class StaleStampProofResultError extends Error {
@@ -262,6 +350,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     digest: string,
     persistedStamps: Utxo[],
     inputs?: StampRestorationInputs,
+    storedMessage?: Pick<MessageWrapper, 'receivedStampPositions'>,
   ) {
     const wallet = inputs ? inputs.wallet : this.wallet
     assert(wallet, 'Wallet not available while deriving received stamps')
@@ -271,24 +360,41 @@ export class RelayClient extends ReadOnlyRelayClient {
     assert(identityPrivateKey, 'No identity privkey set while deriving stamps')
     assert(/^[0-9a-fA-F]{64}$/.test(digest), 'Invalid payload digest')
 
+    const annotated =
+      storedMessage !== undefined &&
+      Object.prototype.hasOwnProperty.call(storedMessage, 'receivedStampPositions')
+    let groups: ReceivedStampGroup[]
+    if (annotated) {
+      const verified = groupAnnotatedStamps(
+        persistedStamps,
+        storedMessage?.receivedStampPositions,
+      )
+      if (!verified) {
+        console.error('Invalid persisted stamp positions; refusing to restore')
+        return []
+      }
+      groups = verified
+    } else {
+      const legacyGroups: Array<{ txId: string; outputs: Utxo[] }> = []
+      for (const persistedStamp of persistedStamps) {
+        let group = legacyGroups.find(item => item.txId === persistedStamp.txId)
+        if (!group) {
+          group = { txId: persistedStamp.txId, outputs: [] }
+          legacyGroups.push(group)
+        }
+        group.outputs.push(persistedStamp)
+      }
+      groups = legacyGroups.map(({ outputs }, transactionOrdinal) => ({
+        transactionOrdinal,
+        outputs,
+      }))
+    }
+
     const payloadDigest = Buffer.from(digest, 'hex')
     const stampRootHDPrivKey = this.payloadConstructor
       .constructStampHDPrivateKey(payloadDigest, identityPrivateKey)
       .deriveChild(44)
       .deriveChild(145)
-
-    // receiveMessage() derives child i once per stamp transaction and child j
-    // once per listed vout. Preserve the persisted encounter order so the same
-    // deterministic keys are reconstructed after restart.
-    const groups: Array<{ txId: string; outputs: Utxo[] }> = []
-    for (const persistedStamp of persistedStamps) {
-      let group = groups.find(item => item.txId === persistedStamp.txId)
-      if (!group) {
-        group = { txId: persistedStamp.txId, outputs: [] }
-        groups.push(group)
-      }
-      group.outputs.push(persistedStamp)
-    }
 
     const derived: Array<{
       persistedStamp: Utxo
@@ -296,9 +402,9 @@ export class RelayClient extends ReadOnlyRelayClient {
       address: string
     }> = []
 
-    for (const [i, group] of groups.entries()) {
-      const stampTxHDPrivKey = stampRootHDPrivKey.deriveChild(i)
-      for (const [j, persistedStamp] of group.outputs.entries()) {
+    for (const { transactionOrdinal, outputs } of groups) {
+      const stampTxHDPrivKey = stampRootHDPrivKey.deriveChild(transactionOrdinal)
+      for (const [j, persistedStamp] of outputs.entries()) {
         const outputPrivKey = stampTxHDPrivKey.deriveChild(j).privateKey
         const computedAddress = new PublicKey(
           crypto.Point.pointToCompressed(outputPrivKey.toPublicKey().point),
@@ -311,6 +417,9 @@ export class RelayClient extends ReadOnlyRelayClient {
             'Persisted stamp address does not match re-derived key; refusing to restore',
             calcUtxoId(persistedStamp),
           )
+          if (annotated) {
+            return []
+          }
           continue
         }
 
@@ -437,6 +546,7 @@ export class RelayClient extends ReadOnlyRelayClient {
         messageWrapper.index,
         persistedStamps,
         inputs,
+        messageWrapper,
       )
       for (const item of derived) {
         if (!hasCurrentClient()) {
@@ -643,6 +753,7 @@ export class RelayClient extends ReadOnlyRelayClient {
       digest,
       persistedStampUtxos,
       inputs,
+      message,
     )
     assert(
       derivedStamps.length === persistedStampUtxos.length,
@@ -1301,13 +1412,19 @@ export class RelayClient extends ReadOnlyRelayClient {
     }
 
     const operation = Promise.resolve().then(async () => {
-      const finalizedMessage = await this.receiveParsedMessage(
+      const prepared = await this.receiveParsedMessage(
         parsedMessage,
         receivedTime,
       )
-      if (finalizedMessage) {
-        await this.messageStore.saveMessage(finalizedMessage)
+      if (!prepared) {
+        return null
       }
+      const { finalizedMessage, receivedStampPositions } = prepared
+      await this.messageStore.saveMessage(
+        receivedStampPositions.length > 0
+          ? { ...finalizedMessage, receivedStampPositions }
+          : finalizedMessage,
+      )
       return finalizedMessage
     })
     this.receivingMessages.set(digest, operation)
@@ -1323,13 +1440,14 @@ export class RelayClient extends ReadOnlyRelayClient {
     receivedTime = Date.now(),
   ): Promise<ReceivedMessageWrapper | null> {
     const parsedMessage = messageMixin(this.displayNetwork, rawMessage).parse()
-    return this.receiveParsedMessage(parsedMessage, receivedTime)
+    const prepared = await this.receiveParsedMessage(parsedMessage, receivedTime)
+    return prepared?.finalizedMessage ?? null
   }
 
   private async receiveParsedMessage(
     preParsedMessage: ParsedMessage,
     receivedTime: number,
-  ): Promise<ReceivedMessageWrapper | null> {
+  ): Promise<PreparedReceipt | null> {
     const senderAddress = preParsedMessage.sourcePublicKey
       .toAddress(this.displayNetwork)
       .toCashAddress() // TODO: Make generic
@@ -1425,6 +1543,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     // Add UTXO
     const stampOutpoints = parsedMessage.stamp.getStampOutpointsList()
     const outpoints: Utxo[] = []
+    const receivedStampPositions: ReceivedStampPosition[] = []
 
     const walletUtxos: Utxo[] = []
     const spentUtxoIds: string[] = []
@@ -1491,6 +1610,11 @@ export class RelayClient extends ReadOnlyRelayClient {
         } as Utxo
         outpoints.push(stampOutput)
         if (!outbound) {
+          receivedStampPositions.push({
+            outpointId: calcUtxoId(stampOutput),
+            transactionOrdinal: i,
+            voutOrdinal: j,
+          })
           walletUtxos.push({
             ...stampOutput,
             privKey: Object.freeze(outputPrivKey),
@@ -1595,7 +1719,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     for (const utxoId of effects.spentUtxoIds) {
       await wallet.deleteUtxo(utxoId)
     }
-    return finalizeMessage()
+    return { finalizedMessage: finalizeMessage(), receivedStampPositions }
   }
 
   private putReceivedOutputs(

@@ -3,7 +3,7 @@ const fs = require('fs')
 const Module = require('module')
 const path = require('path')
 const ts = require('typescript')
-const { PrivateKey } = require('bitcore-lib-xec')
+const { PrivateKey, PublicKey, crypto } = require('bitcore-lib-xec')
 
 const root = path.join(__dirname, '..')
 process.env.NODE_PATH = root
@@ -56,6 +56,82 @@ async function validate(utxos) {
   )
 }
 
+function validateStoredStampPositions() {
+  const networkName = 'testnet'
+  const identityPrivKey = new PrivateKey('01'.repeat(32), networkName)
+  const relay = new RelayClient(
+    'https://finney.invalid',
+    { identityPrivKey },
+    { networkName, getPubKey: () => null, messageStore: {} },
+  )
+  const digest = Buffer.alloc(32, 2)
+  const publicRoot = relay.payloadConstructor
+    .constructStampHDPublicKey(digest, identityPrivKey.toPublicKey())
+    .deriveChild(44)
+    .deriveChild(145)
+  const txId = 'ab'.repeat(32)
+  function stamp(transactionOrdinal, voutOrdinal, outputIndex) {
+    const child = publicRoot
+      .deriveChild(transactionOrdinal)
+      .deriveChild(voutOrdinal).publicKey
+    const compressed = new PublicKey(crypto.Point.pointToCompressed(child.point))
+    return {
+      outpoint: {
+        type: 'stamp',
+        txId,
+        outputIndex,
+        address: compressed.toAddress(networkName).toCashAddress(),
+        satoshis: 546,
+      },
+      position: {
+        outpointId: txId + '_' + outputIndex,
+        transactionOrdinal,
+        voutOrdinal,
+      },
+    }
+  }
+  function derive(outpoints, metadata = {}) {
+    const stored = JSON.parse(
+      JSON.stringify({ message: { outpoints }, ...metadata }),
+    )
+    return relay.deriveReceivedStampKeys(
+      digest.toString('hex'),
+      stored.message.outpoints,
+      undefined,
+      stored,
+    ).map(({ persistedStamp }) => persistedStamp)
+  }
+
+  const original = [stamp(1, 0, 17), stamp(1, 1, 12), stamp(3, 0, 6)]
+  const [first, second, third] = original
+  const reordered = [third.outpoint, second.outpoint, first.outpoint]
+  assert.deepStrictEqual(
+    derive(reordered, {
+      receivedStampPositions: [second.position, third.position, first.position],
+    }),
+    original.map(({ outpoint }) => outpoint),
+  )
+  assert.deepStrictEqual(derive(reordered), [])
+
+  const historical = [stamp(0, 0, 17), stamp(0, 1, 12)]
+  const oldOutpoints = historical.map(({ outpoint }) => outpoint)
+  const oldPositions = historical.map(({ position }) => position)
+  assert.deepStrictEqual(derive(oldOutpoints), oldOutpoints)
+  assert.deepStrictEqual(
+    derive(oldOutpoints, { receivedStampPositions: [oldPositions[0]] }),
+    [],
+  )
+  assert.deepStrictEqual(
+    derive(oldOutpoints, {
+      receivedStampPositions: oldPositions.map(position => ({
+        ...position,
+        transactionOrdinal: 1,
+      })),
+    }),
+    [],
+  )
+}
+
 ;(async () => {
   const valid = await validate([
     {
@@ -97,6 +173,8 @@ async function validate(utxos) {
   assert.strictEqual(mempool.confirmed, false)
 
   console.log('PASS: received outputs require exact Chronik outpoint and value')
+  validateStoredStampPositions()
+  console.log('PASS: stored received stamp positions and historical fallback')
 })().catch(err => {
   console.error(err)
   process.exitCode = 1

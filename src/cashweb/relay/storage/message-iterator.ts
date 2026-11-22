@@ -17,14 +17,21 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
   private closed = false
   private endRequested = false
   private failure?: Error & { cleanupError?: Error }
+  private readonly assertReadAdmission?: () => void
 
-  constructor(db: MessageDatabase, lastServerTimeKey: string) {
+  constructor(
+    db: MessageDatabase,
+    lastServerTimeKey: string,
+    assertReadAdmission?: () => void,
+  ) {
     this.db = db
     this.lastServerTimeKey = lastServerTimeKey
+    this.assertReadAdmission = assertReadAdmission
   }
 
   private read(): Promise<{ key?: string; value?: string }> {
     return new Promise((resolve, reject) => {
+      this.assertReadAdmission?.()
       this.cursor!.next((error, key, value) => {
         if (error) {
           reject(new Error('Unable to read message iterator'))
@@ -89,6 +96,7 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
       }
       if (!this.cursor) {
         try {
+          this.assertReadAdmission?.()
           this.cursor = this.db.iterator({})
         } catch {
           this.failure = new Error('Unable to open message iterator')

@@ -304,7 +304,9 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async getIterator(): Promise<AsyncIterableIterator<MessageWrapper>> {
-    return new MessageIterator(this.db, metadataKeys.lastServerTime)
+    return new MessageIterator(this.db, metadataKeys.lastServerTime, () =>
+      this.assertNotClosing(),
+    )
   }
 
   /**

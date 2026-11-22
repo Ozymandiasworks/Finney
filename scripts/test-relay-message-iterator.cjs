@@ -102,7 +102,10 @@ async function main() {
   const { MessageIterator } = await import(pathToFileURL(source).href)
   const integration = fs.readFileSync(store, 'utf8')
   assert.match(integration, /import \{ MessageIterator \} from '\.\/message-iterator'/)
-  assert.match(integration, /return new MessageIterator\(this\.db, metadataKeys\.lastServerTime\)/)
+  assert.match(
+    integration,
+    /return new MessageIterator\(this\.db, metadataKeys\.lastServerTime, \(\) =>\s*this\.assertNotClosing\(\),\s*\)/,
+  )
   assert.doesNotMatch(integration, /class MessageIterator/)
   const tests = []
 
@@ -380,6 +383,71 @@ async function main() {
         assert.deepEqual(await iterator.next(), done)
       }
       assert.deepEqual(fixture.state, { opens: 1, reads: 2, ends: 1, closes: 0 })
+    }
+  }])
+
+  tests.push(['terminal close refuses a lazy cursor without opening or ending anything', async () => {
+    const fixture = database()
+    let closing = false
+    const guard = () => {
+      if (closing) throw new Error('Relay message store is closing or closed')
+    }
+    const iterator = new MessageIterator(fixture.db, lastServerTimeKey, guard)
+    const returned = new MessageIterator(fixture.db, lastServerTimeKey, guard)
+    closing = true
+    const error = await rejection(iterator.next(), 'Unable to open message iterator')
+    await sticky(iterator, error)
+    assert.deepEqual(await returned.return(), done)
+    assert.deepEqual(await returned.next(), done)
+    assert.deepEqual(fixture.state, { opens: 0, reads: 0, ends: 0, closes: 0 })
+  }])
+
+  tests.push(['terminal close refuses the next cursor read and ends its admitted cursor once', async () => {
+    const first = message('first')
+    const fixture = database({
+      records: [{ key: first.index, value: JSON.stringify(first) }],
+    })
+    let closing = false
+    const iterator = new MessageIterator(fixture.db, lastServerTimeKey, () => {
+      if (closing) throw new Error('Relay message store is closing or closed')
+    })
+    assert.deepEqual(await iterator.next(), { done: false, value: first })
+    closing = true
+    const error = await rejection(iterator.next(), 'Unable to read message iterator')
+    await sticky(iterator, error)
+    assert.deepEqual(fixture.state, { opens: 1, reads: 1, ends: 1, closes: 0 })
+  }])
+
+  tests.push(['terminal close permits a held read to settle but fences metadata continuation', async () => {
+    for (const metadata of [true, false]) {
+      let callback
+      const fixture = database({
+        onNext(read, index) {
+          assert.equal(index, 0)
+          callback = read
+        },
+      })
+      let closing = false
+      const iterator = new MessageIterator(fixture.db, lastServerTimeKey, () => {
+        if (closing) throw new Error('Relay message store is closing or closed')
+      })
+      const pending = iterator.next()
+      const observed = pending.then(value => ({ value }), error => ({ error }))
+      await tick()
+      assert.equal(typeof callback, 'function')
+      closing = true
+      if (metadata) {
+        callback(null, lastServerTimeKey, '0')
+        const { error } = await observed
+        await rejection(Promise.reject(error), 'Unable to read message iterator')
+        await sticky(iterator, error)
+      } else {
+        const first = message('held')
+        callback(null, first.index, JSON.stringify(first))
+        assert.deepEqual(await observed, { value: { done: false, value: first } })
+        assert.deepEqual(await iterator.return(), done)
+      }
+      assert.deepEqual(fixture.state, { opens: 1, reads: 1, ends: 1, closes: 0 })
     }
   }])
 

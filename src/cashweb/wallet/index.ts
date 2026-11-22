@@ -43,6 +43,10 @@ function shuffleArray(arr: unknown[]) {
 type PrivateKeyData = { privKey: PrivateKey }
 type AddressData = { address: string; change: boolean } & PrivateKeyData
 type AddressGenerator = (txnNumber: number) => (output: number) => PublicKey
+type ChronikPollingOwner = {
+  revoked: boolean
+  isCurrent: () => boolean
+}
 // UnspendOutpout.fromObject can work with this
 type BuildableUtxo = Utxo & { script?: string }
 
@@ -84,6 +88,7 @@ export class Wallet {
   txIdHandled: Set<string> = new Set()
   chronikPollingTimer: ReturnType<typeof setInterval> | undefined
   chronikPollingInFlight = false
+  private chronikPollingOwner: ChronikPollingOwner | undefined
   private chronikListenerInit: symbol | undefined
   private chronikListenerDispatch: symbol | undefined
 
@@ -114,6 +119,10 @@ export class Wallet {
       this.restorationBinding = Symbol()
     }
     if (clientChanged || this.chronikWs !== chronikWs) {
+      const pollingOwner = this.chronikPollingOwner
+      if (pollingOwner) {
+        pollingOwner.revoked = true
+      }
       this.chronikListenerInit = undefined
       this.chronikListenerDispatch = undefined
     }
@@ -166,11 +175,7 @@ export class Wallet {
       if (!isCurrent()) {
         return
       }
-      const timer = this.chronikPollingTimer
-      if (timer !== undefined) {
-        clearInterval(timer)
-        this.chronikPollingTimer = undefined
-      }
+      this.stopChronikPollingFallback()
     } catch (err) {
       if (!isCurrent()) {
         return
@@ -356,7 +361,10 @@ export class Wallet {
     }
   }
 
-  async updateUTXOsFromPkh(pkh: string) {
+  async updateUTXOsFromPkh(pkh: string, isCurrentPoll?: () => boolean) {
+    if (isCurrentPoll && !isCurrentPoll()) {
+      return
+    }
     const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
     assert(chronikClient, 'missing client in updateUTXOsFromScriptHash')
     try {
@@ -369,6 +377,9 @@ export class Wallet {
         addressData.address === address &&
         addressData.privKey === privKey
       const apply = this.prepareOrdinaryScriptRefresh(storage, address)
+      if (isCurrentPoll && !isCurrentPoll()) {
+        return
+      }
       const chronikUtxos = await chronikClient.script('p2pkh', pkh).utxos()
       if (!isAddressCurrent()) {
         return
@@ -391,27 +402,55 @@ export class Wallet {
     }
   }
 
-  async updateHDUTXOs() {
+  async updateHDUTXOs(isCurrentPoll?: () => boolean) {
     // Check HD Wallet
     await P.map(
       this.addressDataByPkh.keys(),
-      pkh => this.updateUTXOsFromPkh(pkh),
+      pkh => this.updateUTXOsFromPkh(pkh, isCurrentPoll),
       { concurrency: 5 },
     )
   }
 
-  startChronikPollingFallback(intervalMs = 15000) {
-    if (this.chronikPollingTimer !== undefined) {
+  private stopChronikPollingFallback(owner = this.chronikPollingOwner) {
+    if (this.chronikPollingOwner !== owner) {
       return
+    }
+    const timer = this.chronikPollingTimer
+    this.chronikPollingOwner = undefined
+    this.chronikPollingTimer = undefined
+    if (timer !== undefined) {
+      clearInterval(timer)
+    }
+  }
+
+  startChronikPollingFallback(intervalMs = 15000) {
+    if (this.chronikPollingOwner?.isCurrent()) {
+      return
+    }
+    this.stopChronikPollingFallback()
+
+    const { isCurrent: isCurrentWallet } = this.captureOutpointLookup()
+    const chronikWs = this.chronikWs
+    const owner: ChronikPollingOwner = {
+      revoked: false,
+      isCurrent: () =>
+        this.chronikPollingOwner === owner &&
+        !owner.revoked &&
+        this.chronikWs === chronikWs &&
+        isCurrentWallet(),
     }
 
     const refresh = async () => {
+      if (!owner.isCurrent()) {
+        this.stopChronikPollingFallback(owner)
+        return
+      }
       if (this.chronikPollingInFlight) {
         return
       }
       this.chronikPollingInFlight = true
       try {
-        await this.updateHDUTXOs()
+        await this.updateHDUTXOs(owner.isCurrent)
       } catch (err) {
         console.error('Chronik HTTP polling refresh failed', err)
       } finally {
@@ -419,11 +458,21 @@ export class Wallet {
       }
     }
 
+    this.chronikPollingOwner = owner
     console.warn(`Chronik HTTP polling fallback active every ${intervalMs} ms`)
     void refresh()
-    this.chronikPollingTimer = setInterval(() => {
-      void refresh()
-    }, intervalMs)
+    if (!owner.isCurrent()) {
+      this.stopChronikPollingFallback(owner)
+      return
+    }
+    try {
+      this.chronikPollingTimer = setInterval(() => {
+        void refresh()
+      }, intervalMs)
+    } catch (err) {
+      this.stopChronikPollingFallback(owner)
+      throw err
+    }
   }
 
   startListeners(): Promise<void> {

@@ -102,7 +102,7 @@ export class LevelMessageStore implements MessageStore {
 
     const dbSchemaVersion = await this.getSchemaVersion()
     this.assertNotClosing()
-    if (!dbSchemaVersion) {
+    if (dbSchemaVersion === 0) {
       await this.setSchemaVersion(currentSchemaVersion)
     } else if (dbSchemaVersion < currentSchemaVersion) {
       console.warn('Outdated DB, may need migration')
@@ -281,17 +281,26 @@ export class LevelMessageStore implements MessageStore {
       return this.schemaVersion
     }
 
+    let value: string
     try {
-      const value: string = await this.ownedMetadataDb.get(
-        metadataKeys.schemaVersion,
-      )
-      return JSON.parse(value)
+      value = await this.ownedMetadataDb.get(metadataKeys.schemaVersion)
     } catch (err: any) {
-      if (err.type === 'NotFoundError') {
+      if (err?.type === 'NotFoundError') {
         return 0
       }
       throw err
     }
+
+    const version: unknown = JSON.parse(value)
+    if (
+      typeof version !== 'number' ||
+      !Number.isSafeInteger(version) ||
+      version < 0 ||
+      !isExactJsonInteger(value)
+    ) {
+      throw new Error('Invalid stored relay schema version')
+    }
+    return version
   }
 
   private async setSchemaVersion(schemaVersion: number): Promise<void> {

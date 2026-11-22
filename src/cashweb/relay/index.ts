@@ -77,6 +77,13 @@ type ReceiptContext = {
   isCurrent: () => boolean
 }
 
+type RelaySocketSession = {
+  mailbox: string
+  isCurrent: () => boolean
+  replaceSocket: (socket: WebSocket) => void
+  stop: () => void
+}
+
 type ReceivingMessage = {
   isCurrent: ReceiptContext['isCurrent']
   result: Promise<ReceivedMessageWrapper | null>
@@ -313,6 +320,7 @@ export class RelayClient extends ReadOnlyRelayClient {
   private stampRestorationWalletBinding = Symbol()
   private stampProofAuthBinding = Symbol()
   private readonly receivingMessages = new Map<string, ReceivingMessage>()
+  private relaySocketSession?: RelaySocketSession
 
   constructor(
     url: string,
@@ -347,17 +355,17 @@ export class RelayClient extends ReadOnlyRelayClient {
   }
 
   setToken(token: string) {
-    if (this.token !== token) {
-      this.stampProofAuthBinding = Symbol()
-    }
+    if (this.token === token) return
+    this.stampProofAuthBinding = Symbol()
     this.token = token
+    this.closeWebsocket()
   }
 
   setWallet(wallet: Wallet) {
-    if (this.wallet !== wallet) {
-      this.stampRestorationWalletBinding = Symbol()
-    }
+    if (this.wallet === wallet) return
+    this.stampRestorationWalletBinding = Symbol()
     this.wallet = wallet
+    this.closeWebsocket()
   }
 
   /**
@@ -657,48 +665,136 @@ export class RelayClient extends ReadOnlyRelayClient {
     return await pop.getPaymentRequest(url, 'put')
   }
 
+  closeWebsocket() {
+    const session = this.relaySocketSession
+    this.relaySocketSession = undefined
+    session?.stop()
+  }
+
   setUpWebsocket(address: string | Address) {
     assert(this.token, 'missing tokenw hile setting up websocket')
     const addressLegacy = this.toAPIAddress(address)
+    const context = this.captureReceiptContext()
+    const events = this.events
 
     const url = new URL(`/ws/${addressLegacy}`, this.url)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     url.searchParams.set('access_token', this.token)
-    const socket = new WebSocket(url.toString())
-    socket.binaryType = 'arraybuffer'
+    const firstSocket = new WebSocket(url.toString())
 
-    socket.onmessage = event => {
-      const buffer = event.data as ArrayBuffer
-      const message = Message.deserializeBinary(new Uint8Array(buffer))
-      const context = this.captureReceiptContext()
-      this.receiveAndSaveMessage(message, context)
-        .then(finalizedMessage => {
-          if (!finalizedMessage || !context.isCurrent()) {
-            // We didn't get a valid message, or we already processed it before
+    const previous = this.relaySocketSession
+    if (previous?.mailbox === addressLegacy && previous.isCurrent()) {
+      previous.replaceSocket(firstSocket)
+      return
+    }
+
+    let closeSocket: (() => void) | undefined
+    let reconnect: ReturnType<typeof setTimeout> | undefined
+    let connected = false
+    const retireSocket = () => {
+      if (reconnect !== undefined) {
+        clearTimeout(reconnect)
+        reconnect = undefined
+      }
+      const close = closeSocket
+      closeSocket = undefined
+      const wasConnected = connected
+      connected = false
+      close?.()
+      return wasConnected
+    }
+    const ownsSession = () => this.relaySocketSession === session
+    const isCurrent = () => ownsSession() && context.isCurrent()
+    const receiptContext = { ...context, isCurrent }
+
+    const attachSocket = (socket: WebSocket) => {
+      socket.binaryType = 'arraybuffer'
+      let closed = false
+      const ownsSocket = () => closeSocket === closeThisSocket
+      const canReceive = () => !closed && ownsSocket() && isCurrent()
+      const onMessage = (event: WebSocket.MessageEvent) => {
+        if (!canReceive()) return
+        const buffer = event.data as ArrayBuffer
+        const message = Message.deserializeBinary(new Uint8Array(buffer))
+        this.receiveAndSaveMessage(message, receiptContext)
+          .then(finalizedMessage => {
+            if (finalizedMessage && isCurrent()) {
+              events.emit('receivedMessages', [finalizedMessage])
+            }
+          })
+          .catch(err => {
+            if (isCurrent()) console.error(err)
+          })
+      }
+      const onError = (err: WebSocket.ErrorEvent) => {
+        if (canReceive()) events.emit('error', err)
+      }
+      const onOpen = () => {
+        if (!canReceive()) return
+        connected = true
+        events.emit('opened')
+      }
+      const detachInput = () => {
+        socket.removeEventListener('message', onMessage)
+        socket.removeEventListener('open', onOpen)
+      }
+      const onClose = () => {
+        const wasClosed = closed
+        const wasCurrent = canReceive()
+        closed = true
+        detachInput()
+        socket.removeEventListener('error', onError)
+        socket.removeEventListener('close', onClose)
+        if (wasClosed || !ownsSocket()) return
+        if (wasCurrent) {
+          connected = false
+          events.emit('disconnected')
+          // A listener may replace just the socket, or the whole session.
+          if (!ownsSocket()) return
+          if (isCurrent()) {
+            const timer = setTimeout(() => {
+              if (reconnect !== timer) return
+              reconnect = undefined
+              if (isCurrent()) attachSocket(new WebSocket(url.toString()))
+              else if (ownsSession()) this.closeWebsocket()
+            }, this.relayReconnectInterval)
+            reconnect = timer
             return
           }
-          this.events.emit('receivedMessages', [finalizedMessage])
-        })
-        .catch(err => console.error(err))
+        }
+        if (ownsSession()) this.closeWebsocket()
+      }
+      const closeThisSocket = () => {
+        if (closed) return
+        closed = true
+        detachInput()
+        // Node ws can emit an error when closing a pending handshake.
+        // Keep its guarded error listener until the close event.
+        socket.close()
+      }
+      closeSocket = closeThisSocket
+      socket.addEventListener('message', onMessage)
+      socket.addEventListener('error', onError)
+      socket.addEventListener('open', onOpen)
+      socket.addEventListener('close', onClose)
     }
 
-    const disconnectHandler = () => {
-      this.events.emit('disconnected')
-      setTimeout(() => {
-        assert(this.token, 'missing tokenw hile setting up websocket')
-        this.setUpWebsocket(address)
-      }, this.relayReconnectInterval)
+    const session: RelaySocketSession = {
+      mailbox: addressLegacy,
+      isCurrent,
+      replaceSocket(socket) {
+        const wasConnected = retireSocket()
+        attachSocket(socket)
+        if (wasConnected) events.emit('disconnected')
+      },
+      stop() {
+        if (retireSocket()) events.emit('disconnected')
+      },
     }
-
-    socket.onerror = err => {
-      this.events.emit('error', err)
-    }
-    socket.onclose = () => {
-      disconnectHandler()
-    }
-    socket.onopen = () => {
-      this.events.emit('opened')
-    }
+    this.relaySocketSession = session
+    attachSocket(firstSocket)
+    // The new session owns the connection before any old notification.
+    previous?.stop()
   }
 
   async getRawPayload(address: string, digest: Uint8Array) {
@@ -1649,7 +1745,7 @@ export class RelayClient extends ReadOnlyRelayClient {
           await this.getRawPayload(myAddress, payloadDigest),
         )
       } catch (err) {
-        console.error(err)
+        if (isCurrent()) console.error(err)
         throw err
       }
     }

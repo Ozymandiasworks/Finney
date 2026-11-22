@@ -722,8 +722,8 @@ export class RelayClient extends ReadOnlyRelayClient {
               events.emit('receivedMessages', [finalizedMessage])
             }
           })
-          .catch(err => {
-            if (isCurrent()) console.error(err)
+          .catch(() => {
+            if (isCurrent()) console.error('Unable to process relay receipt')
           })
       }
       const onError = (err: WebSocket.ErrorEvent) => {
@@ -1745,7 +1745,7 @@ export class RelayClient extends ReadOnlyRelayClient {
           await this.getRawPayload(myAddress, payloadDigest),
         )
       } catch (err) {
-        if (isCurrent()) console.error(err)
+        if (isCurrent()) console.error('Unable to fetch relay receipt payload')
         throw err
       }
     }
@@ -2155,9 +2155,9 @@ export class RelayClient extends ReadOnlyRelayClient {
         },
         20,
       )
-    } catch (err) {
+    } catch {
       batchFailed = true
-      console.error('Unable to deserialize message:', getErrorMessage(err))
+      console.error('Unable to process relay receipt batch')
     }
     assertCurrent()
     const savedMessages = finalizedMessages.filter(Boolean)

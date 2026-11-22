@@ -14,6 +14,23 @@ import { OutpointIterator } from './outpoint-iterator'
 import { calcUtxoId } from '../helpers'
 import { Utxo, UtxoId } from 'src/cashweb/types/utxo'
 
+function openProviderDatabase(location: string): Promise<LevelDB> {
+  // The locked factory supports a callback beyond the local one-argument declaration.
+  const open = level as (
+    path: string,
+    callback: (error: Error | null, database: LevelDB) => void,
+  ) => LevelDB
+  return new Promise<LevelDB>((resolve, reject) => {
+    open(location, (error, database) => {
+      if (error) {
+        reject(error)
+      } else {
+        resolve(database)
+      }
+    })
+  })
+}
+
 const metadataKeys = {
   schemaVersion: 'schemaVersion',
   lastServerTime: 'lastServerTime',
@@ -266,7 +283,7 @@ export class LevelUtxoStore implements UtxoStore {
   }
 
   get db() {
-    if (!this.openedDb) {
+    if (this.opening || this.closing || !this.openedDb || !this.openedMetadataDb) {
       throw new Error('No db opened')
     }
     return this.openedDb
@@ -284,8 +301,8 @@ export class LevelUtxoStore implements UtxoStore {
     }
     this.opening = true
     try {
-      this.openedDb = level(this.utxoDbLocation)
-      this.openedMetadataDb = level(this.metadataDbLocation)
+      this.openedDb = await openProviderDatabase(this.utxoDbLocation)
+      this.openedMetadataDb = await openProviderDatabase(this.metadataDbLocation)
       const dbSchemaVersion = await this.getSchemaVersion()
       if (!dbSchemaVersion) {
         await this.setSchemaVersion(currentSchemaVersion)
@@ -295,9 +312,8 @@ export class LevelUtxoStore implements UtxoStore {
         console.warn('Newer DB found. Client downgraded?')
       }
     } catch (error) {
-      this.opening = false
       try {
-        await this.Close()
+        await this.drainAndClose()
       } catch (cleanupError) {
         const failure: Error & { cause?: unknown; cleanupError?: unknown } =
           new Error('Unable to open wallet databases')
@@ -404,6 +420,10 @@ export class LevelUtxoStore implements UtxoStore {
         Promise.reject(new Error('Await Open before closing wallet databases')),
       )
     }
+    return this.drainAndClose()
+  }
+
+  private drainAndClose(): Promise<void> {
     if (this.closeAttempt) {
       return this.closeAttempt
     }

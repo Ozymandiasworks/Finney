@@ -6,6 +6,23 @@ import { MessageWrapper } from 'src/cashweb/types/messages'
 import level, { LevelDB, LevelDBBatchOperation } from 'level'
 import { join } from 'path'
 
+function openProviderDatabase(location: string): Promise<LevelDB> {
+  // The locked factory supports a callback beyond the local one-argument declaration.
+  const open = level as (
+    path: string,
+    callback: (error: Error | null, database: LevelDB) => void,
+  ) => LevelDB
+  return new Promise<LevelDB>((resolve, reject) => {
+    open(location, (error, database) => {
+      if (error) {
+        reject(error)
+      } else {
+        resolve(database)
+      }
+    })
+  })
+}
+
 const metadataKeys = {
   schemaVersion: 'schemaVersion',
   lastServerTime: 'lastServerTime',
@@ -34,6 +51,7 @@ export class LevelMessageStore implements MessageStore {
   private openedDb?: LevelDB
   private openedMetadataDb?: LevelDB
   private pendingWrites: Promise<void> = Promise.resolve()
+  private opening?: Promise<void>
   private closing = false
   private closePromise?: Promise<void>
 
@@ -43,24 +61,16 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async Open() {
-    if (this.closing) {
-      throw new Error('Relay message store is closing or closed')
-    }
-    if (this.openedDb || this.openedMetadataDb) {
+    this.assertNotClosing()
+    if (this.opening || this.openedDb || this.openedMetadataDb) {
       throw new Error('Relay databases already opened')
     }
+    // Register initialization before entering either provider.
+    const opening = Promise.resolve().then(() => this.initializeDatabases())
+    this.opening = opening
     try {
-      this.openedDb = level(this.messageDbLocation)
-      this.openedMetadataDb = level(this.metadataDbLocation)
-
-      const dbSchemaVersion = await this.getSchemaVersion()
-      if (!dbSchemaVersion) {
-        await this.setSchemaVersion(currentSchemaVersion)
-      } else if (dbSchemaVersion < currentSchemaVersion) {
-        console.warn('Outdated DB, may need migration')
-      } else if (dbSchemaVersion > currentSchemaVersion) {
-        console.warn('Newer DB found. Client downgraded?')
-      }
+      await opening
+      this.assertNotClosing()
     } catch (error) {
       try {
         await this.Close()
@@ -72,12 +82,47 @@ export class LevelMessageStore implements MessageStore {
         throw failure
       }
       throw error
+    } finally {
+      this.opening = undefined
     }
+  }
+
+  private assertNotClosing(): void {
+    if (this.closing) {
+      throw new Error('Relay message store is closing or closed')
+    }
+  }
+
+  private async initializeDatabases(): Promise<void> {
+    this.assertNotClosing()
+    this.openedDb = await openProviderDatabase(this.messageDbLocation)
+    this.assertNotClosing()
+    this.openedMetadataDb = await openProviderDatabase(this.metadataDbLocation)
+    this.assertNotClosing()
+
+    const dbSchemaVersion = await this.getSchemaVersion()
+    this.assertNotClosing()
+    if (!dbSchemaVersion) {
+      await this.setSchemaVersion(currentSchemaVersion)
+    } else if (dbSchemaVersion < currentSchemaVersion) {
+      console.warn('Outdated DB, may need migration')
+    } else if (dbSchemaVersion > currentSchemaVersion) {
+      console.warn('Newer DB found. Client downgraded?')
+    }
+    this.assertNotClosing()
   }
 
   async Close() {
     if (!this.closePromise) {
       this.closing = true
+      if (this.opening) {
+        // Drain initialization, excluding the public Open's cleanup wait.
+        const initialized = this.opening.then(
+          () => undefined,
+          () => undefined,
+        )
+        this.pendingWrites = this.pendingWrites.then(() => initialized)
+      }
       this.closePromise = this.pendingWrites.then(() =>
         closeDatabases(this.openedDb, this.openedMetadataDb),
       )
@@ -89,7 +134,10 @@ export class LevelMessageStore implements MessageStore {
     if (this.closing) {
       return Promise.reject(new Error('Relay message store is closing or closed'))
     }
-    const pending = this.pendingWrites.then(operation)
+    const pending = this.pendingWrites.then(() => {
+      const opening = this.opening
+      return opening ? opening.then(operation) : operation()
+    })
     this.pendingWrites = pending.then(
       () => undefined,
       () => undefined,
@@ -97,14 +145,32 @@ export class LevelMessageStore implements MessageStore {
     return pending
   }
 
+  private assertReadAdmission(): void {
+    this.assertNotClosing()
+    if (this.opening || !this.openedDb || !this.openedMetadataDb) {
+      throw new Error('No db opened')
+    }
+  }
+
   get db() {
+    this.assertReadAdmission()
+    return this.ownedDb
+  }
+
+  get metadataDb() {
+    this.assertReadAdmission()
+    return this.ownedMetadataDb
+  }
+
+  // Initialization and admitted writes keep internal handle access while draining.
+  private get ownedDb(): LevelDB {
     if (!this.openedDb) {
       throw new Error('No db opened')
     }
     return this.openedDb
   }
 
-  get metadataDb() {
+  private get ownedMetadataDb(): LevelDB {
     if (!this.openedMetadataDb) {
       throw new Error('No db opened')
     }
@@ -142,7 +208,7 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async deleteMessage(payloadDigest: string): Promise<void> {
-    return this.queueWrite(() => this.db.del(payloadDigest))
+    return this.queueWrite(() => this.ownedDb.del(payloadDigest))
   }
 
   async saveMessage(messageWrapper: MessageWrapper): Promise<void> {
@@ -167,7 +233,7 @@ export class LevelMessageStore implements MessageStore {
           })
         }
       }
-      await this.db.batch(operations)
+      await this.ownedDb.batch(operations)
     })
   }
 
@@ -178,7 +244,7 @@ export class LevelMessageStore implements MessageStore {
     return this.queueWrite(async () => {
       const lastServerTime = await this.readLastServerTime()
       if (newLastServerTime !== undefined && newLastServerTime > lastServerTime) {
-        await this.db.put(
+        await this.ownedDb.put(
           metadataKeys.lastServerTime,
           JSON.stringify(newLastServerTime),
         )
@@ -191,7 +257,7 @@ export class LevelMessageStore implements MessageStore {
   private async readLastServerTime(): Promise<number> {
     let value: string
     try {
-      value = await this.db.get(metadataKeys.lastServerTime)
+      value = await this.ownedDb.get(metadataKeys.lastServerTime)
     } catch (err: any) {
       if (err?.type === 'NotFoundError') {
         return 0
@@ -216,7 +282,7 @@ export class LevelMessageStore implements MessageStore {
     }
 
     try {
-      const value: string = await this.metadataDb.get(
+      const value: string = await this.ownedMetadataDb.get(
         metadataKeys.schemaVersion,
       )
       return JSON.parse(value)
@@ -229,7 +295,7 @@ export class LevelMessageStore implements MessageStore {
   }
 
   private async setSchemaVersion(schemaVersion: number): Promise<void> {
-    await this.metadataDb.put(
+    await this.ownedMetadataDb.put(
       metadataKeys.schemaVersion,
       JSON.stringify(schemaVersion),
     )
@@ -246,8 +312,8 @@ export class LevelMessageStore implements MessageStore {
    */
   async clear() {
     return this.queueWrite(async () => {
-      await this.db.clear()
-      await this.metadataDb.clear()
+      await this.ownedDb.clear()
+      await this.ownedMetadataDb.clear()
       this.schemaVersion = undefined
     })
   }

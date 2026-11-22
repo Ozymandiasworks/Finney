@@ -46,11 +46,16 @@ function observe(promise) {
   return { state, result }
 }
 
-function assertSanitized(error, originals) {
+function assertSanitized(error, originals, failedRoles) {
   assert.ok(error instanceof Error)
   assert.equal(error.message, expectedError)
   assert.equal(error.cause, undefined)
-  assert.deepEqual(Object.getOwnPropertyNames(error).sort(), ['message', 'stack'])
+  assert.equal(error.name, 'Error')
+  assert.deepEqual(error.failedDatabaseRoles, failedRoles)
+  assert.ok(Object.isFrozen(error.failedDatabaseRoles))
+  assert.deepEqual(Object.getOwnPropertyNames(error).sort(), [
+    'failedDatabaseRoles', 'message', 'stack',
+  ])
   assert.equal(inspect(error, { depth: 10 }).includes(marker), false)
   for (const original of originals) assert.notEqual(error, original)
 }
@@ -62,8 +67,11 @@ async function main() {
   assert.match(integration, /import \{ closeDatabases \} from '\.\/close-databases'/)
   assert.match(
     integration,
-    /async Close\(\) \{\s*await closeDatabases\(this\.openedDb, this\.openedMetadataDb\)\s*\}/,
+    /this\.pendingWrites\.then\(\(\) =>\s*closeDatabases\(this\.openedDb, this\.openedMetadataDb\),\s*\)/,
   )
+
+  assert.match(integration, /await this\.Close\(\)\s*\} catch \(cleanupError\)/)
+  assert.match(integration, /failure\.cause = error\s+failure\.cleanupError = cleanupError\s+throw failure/)
 
   const tests = []
 
@@ -99,7 +107,7 @@ async function main() {
       assert.equal(observed.state.settled, false)
       waits[1 - failed].resolve()
       const result = await observed.result
-      assertSanitized(result.error, [original])
+      assertSanitized(result.error, [original], [failed === 0 ? 'messages' : 'metadata'])
       assert.deepEqual(fixtures.map(fixture => fixture.state.otherOperations), [0, 0])
     }
   }])
@@ -117,7 +125,7 @@ async function main() {
       assert.equal(observed.state.settled, false)
       other.resolve()
       const result = await observed.result
-      assertSanitized(result.error, [original])
+      assertSanitized(result.error, [original], [failed === 0 ? 'messages' : 'metadata'])
       assert.deepEqual(fixtures.map(fixture => fixture.state.otherOperations), [0, 0])
     }
   }])
@@ -135,13 +143,13 @@ async function main() {
       }))
       const observed = observe(closeDatabases(fixtures[0].db, fixtures[1].db))
       if (!synchronous) {
-        waits[0].reject(originals[0])
+        waits[1].reject(originals[1])
         await tick()
         assert.equal(observed.state.settled, false)
-        waits[1].reject(originals[1])
+        waits[0].reject(originals[0])
       }
       const result = await observed.result
-      assertSanitized(result.error, originals)
+      assertSanitized(result.error, originals, ['messages', 'metadata'])
       assert.deepEqual(fixtures.map(fixture => fixture.state), [
         { closes: 1, otherOperations: 0 },
         { closes: 1, otherOperations: 0 },
@@ -169,7 +177,7 @@ async function main() {
       const failed = database(() => Promise.reject(original))
       const failingHandles = side === 0 ? [failed.db, undefined] : [undefined, failed.db]
       const result = await observe(closeDatabases(...failingHandles)).result
-      assertSanitized(result.error, [original])
+      assertSanitized(result.error, [original], [side === 0 ? 'messages' : 'metadata'])
       assert.deepEqual(failed.state, { closes: 1, otherOperations: 0 })
     }
   }])
@@ -186,7 +194,7 @@ async function main() {
     const original = new Error(marker + '-duplicate')
     const failing = database(() => { throw original })
     const result = await observe(closeDatabases(failing.db, failing.db)).result
-    assertSanitized(result.error, [original])
+    assertSanitized(result.error, [original], ['messages', 'metadata'])
     assert.deepEqual(failing.state, { closes: 1, otherOperations: 0 })
     assert.deepEqual(outside.state, { closes: 0, otherOperations: 0 })
   }])
@@ -219,7 +227,7 @@ async function main() {
     evidenceType: 'Actual production close helper with synthetic database handles',
     nativeDatabaseExecuted: false,
     fullStoreExecuted: false,
-    storeIntegration: 'Static import and exact Close wiring assertion only',
+    storeIntegration: 'Static write-drain and Open cleanup forwarding assertions only',
     invocationSemantics: 'Deduplication per call; no global once-ever or concurrent Close guarantee',
     passed: results.length - failed,
     failed,

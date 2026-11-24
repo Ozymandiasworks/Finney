@@ -640,8 +640,11 @@ export class RelayClient extends ReadOnlyRelayClient {
           }
           wallet.putUtxo(live)
           restored += 1
-        } catch (err) {
-          console.error('Unable to resolve received stamp against Chronik', err)
+        } catch {
+          if (!hasCurrentClient()) {
+            break restoreMessages
+          }
+          console.error('Unable to rehydrate received stamp')
         }
       }
       // The final outpoint may have failed or skipped while the store changed.

@@ -487,13 +487,13 @@ export class Wallet {
 
     const listenerDispatch = Symbol()
     const { isCurrent: isCurrentWallet } = this.captureOutpointLookup()
+    const canUseListener = () =>
+      this.chronikListenerDispatch === listenerDispatch &&
+      this.chronikWs === chronikWs &&
+      isCurrentWallet()
     this.chronikListenerDispatch = listenerDispatch
     chronikWs.onMessage = msg => {
-      if (
-        this.chronikListenerDispatch !== listenerDispatch ||
-        this.chronikWs !== chronikWs ||
-        !isCurrentWallet()
-      ) {
+      if (!canUseListener()) {
         return
       }
       return this.addressUpdated(msg)
@@ -505,7 +505,7 @@ export class Wallet {
     await chronikWs.waitForOpen()
 
     for (const key of [...this.walletKeys, ...this.changeKeys]) {
-      if (isCurrent?.() === false) {
+      if (!canUseListener() || isCurrent?.() === false) {
         return
       }
       chronikWs.subscribeToScript(

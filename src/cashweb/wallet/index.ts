@@ -47,6 +47,15 @@ type ChronikPollingOwner = {
   revoked: boolean
   isCurrent: () => boolean
 }
+type ListenerTransactionRun = {
+  isCurrent: () => boolean
+  enteredMutation: boolean
+}
+type WalletMutationOwner = {
+  storage: UtxoStore
+  isCurrent: () => boolean
+  admitMutation: () => boolean
+}
 // UnspendOutpout.fromObject can work with this
 type BuildableUtxo = Utxo & { script?: string }
 
@@ -85,6 +94,10 @@ export class Wallet {
   changeKeys: PrivateKeyData[] = []
   addressDataByPkh: Map<string, AddressData> = new Map()
   txIdHandled: Set<string> = new Set()
+  private listenerTransactions = new WeakMap<
+    Set<string>,
+    Map<string, ListenerTransactionRun>
+  >()
   chronikPollingTimer: ReturnType<typeof setInterval> | undefined
   chronikPollingInFlight = false
   private chronikPollingOwner: ChronikPollingOwner | undefined
@@ -281,30 +294,76 @@ export class Wallet {
     }
   }
 
-  async updateUTXOsFromTxid(txid: string) {
-    // FIXME: Chronik sends out subscription hits on the same txid multiple
-    // times if there are multiple addresses on it that you've subscribed to. it
-    // causes a bunch of log spam. We don't need to handle them multiple times.
-    const handled = this.txIdHandled
-    if (handled.has(txid)) {
+  updateUTXOsFromTxid(txid: string) {
+    return this.updateUTXOsFromTxidForOwner(txid)
+  }
+
+  private async updateUTXOsFromTxidForOwner(
+    txid: string,
+    isCurrentListener?: () => boolean,
+  ) {
+    // Chronik can send the same transaction for several subscribed addresses.
+    if (isCurrentListener?.() === false) {
       return
     }
-    handled.add(txid)
-    try {
-      const { chronikClient, isCurrent } = this.captureOutpointLookup()
-      const addressDataByPkh = this.addressDataByPkh
-      assert(chronikClient, 'missing client in updateUTXOsFromTxid')
-      const tx = await chronikClient.tx(txid)
+    const handled = this.txIdHandled
+    let pending = this.listenerTransactions.get(handled)
+    if (handled.has(txid)) {
+      const previous = pending?.get(txid)
       if (
-        !isCurrent() ||
-        this.txIdHandled !== handled ||
-        this.addressDataByPkh !== addressDataByPkh
+        !isCurrentListener ||
+        !previous ||
+        previous.enteredMutation ||
+        previous.isCurrent()
       ) {
-        handled.delete(txid)
         return
       }
-      // Add new outputs that we subscribed tol
+    }
+    const {
+      storage,
+      chronikClient,
+      isCurrent: isCurrentWallet,
+    } = this.captureOutpointLookup()
+    const addressDataByPkh = this.addressDataByPkh
+    const isCurrent = () =>
+      isCurrentWallet() &&
+      this.txIdHandled === handled &&
+      this.addressDataByPkh === addressDataByPkh &&
+      isCurrentListener?.() !== false
+    const claim = isCurrentListener ? { isCurrent, enteredMutation: false } : undefined
+    if (claim) {
+      if (!pending) {
+        pending = new Map()
+        this.listenerTransactions.set(handled, pending)
+      }
+      pending.set(txid, claim)
+    }
+    handled.add(txid)
+
+    const isCurrentRun = () => isCurrent() && (!claim || pending?.get(txid) === claim)
+    const owner = claim && {
+      storage,
+      isCurrent: isCurrentRun,
+      admitMutation: () => {
+        if (!isCurrentRun()) {
+          return false
+        }
+        claim.enteredMutation = true
+        return true
+      },
+    }
+    let completed = false
+    try {
+      assert(chronikClient, 'missing client in updateUTXOsFromTxid')
+      const tx = await chronikClient.tx(txid)
+      if (!isCurrentRun()) {
+        return
+      }
+      // Add new outputs for subscribed addresses.
       for (const [outIdx, txOutput] of tx.outputs.entries()) {
+        if (owner && !isCurrentRun()) {
+          return
+        }
         const script = Script.fromHex(txOutput.outputScript)
         if (!script.isPublicKeyHashOut()) {
           continue
@@ -323,11 +382,24 @@ export class Wallet {
           address: addressData.address,
           privKey: addressData.privKey,
         }
-        this.putUtxo(utxo)
+        if (owner) {
+          this.putUtxoForOwner(utxo, owner)
+        } else {
+          this.putUtxo(utxo)
+        }
+        if (owner && !isCurrentRun()) {
+          return
+        }
       }
 
+      if (owner && !isCurrentRun()) {
+        return
+      }
       // Delete spent inputs
       for (const txInput of tx.inputs) {
+        if (owner && !isCurrentRun()) {
+          return
+        }
         if (!txInput.outputScript) {
           continue
         }
@@ -350,12 +422,25 @@ export class Wallet {
           privKey: addressData.privKey,
         }
         const utxoId = calcUtxoId(utxo)
-        this.deleteUtxo(utxoId)
+        if (owner) {
+          this.deleteUtxoForOwner(utxoId, owner)
+        } else {
+          this.deleteUtxo(utxoId)
+        }
+        if (owner && !isCurrentRun()) {
+          return
+        }
       }
-    } catch (err) {
-      // make sure we clean up incase we fail and need to run this again.
-      handled.delete(txid)
-      throw err
+      completed = !owner || isCurrentRun()
+    } finally {
+      const ownsClaim = claim && pending?.get(txid) === claim
+      // Keep an admitted prefix bound to the original run after retirement.
+      if (!completed && (!claim || (ownsClaim && (!claim.enteredMutation || isCurrentRun())))) {
+        handled.delete(txid)
+      }
+      if (ownsClaim) {
+        pending?.delete(txid)
+      }
     }
   }
 
@@ -495,7 +580,7 @@ export class Wallet {
       if (!canUseListener()) {
         return
       }
-      return this.addressUpdated(msg, canUseListener)
+      return this.addressUpdatedForListener(msg, canUseListener)
     }
 
     // Current Chronik requires the websocket to be open before we register
@@ -713,7 +798,14 @@ export class Wallet {
     }
   }
 
-  async addressUpdated(msg: WsMsgClient, isCurrentListener?: () => boolean) {
+  addressUpdated(msg: WsMsgClient) {
+    return this.addressUpdatedForListener(msg)
+  }
+
+  private async addressUpdatedForListener(
+    msg: WsMsgClient,
+    isCurrentListener?: () => boolean,
+  ) {
     switch (msg.type) {
       case 'Tx':
         switch (msg.msgType) {
@@ -721,7 +813,11 @@ export class Wallet {
           case 'TX_CONFIRMED':
           case 'TX_FINALIZED':
             console.log('Subscription hit', msg)
-            await this.updateUTXOsFromTxid(msg.txid)
+            if (isCurrentListener) {
+              await this.updateUTXOsFromTxidForOwner(msg.txid, isCurrentListener)
+            } else {
+              await this.updateUTXOsFromTxid(msg.txid)
+            }
             return
           case 'TX_REMOVED_FROM_MEMPOOL':
           case 'TX_INVALIDATED':
@@ -1346,6 +1442,13 @@ export class Wallet {
   }
 
   putUtxo(utxo: Utxo) {
+    return this.putUtxoForOwner(utxo)
+  }
+
+  private putUtxoForOwner(utxo: Utxo, owner?: WalletMutationOwner) {
+    if (owner && !owner.isCurrent()) {
+      return
+    }
     assert(utxo.type !== undefined, 'putUtxo utxo wrong format')
     assert(utxo.privKey !== undefined, 'putUtxo utxo wrong format')
     assert(utxo.address !== undefined, 'putUtxo utxo wrong format')
@@ -1354,16 +1457,37 @@ export class Wallet {
     assert(utxo.outputIndex !== undefined, 'putUtxo utxo wrong format')
     // TODO: Nobody should be calling this outside of the wallet
     console.log(`adding utxo ${calcUtxoId(utxo)}`)
-    return this.storage.put(utxo)
+    if (owner && !owner.admitMutation()) {
+      return
+    }
+    return (owner?.storage ?? this.storage).put(utxo)
   }
 
   deleteUtxo(id: string) {
+    this.deleteUtxoForOwner(id)
+  }
+
+  private deleteUtxoForOwner(id: string, owner?: WalletMutationOwner) {
+    if (owner && !owner.isCurrent()) {
+      return
+    }
     console.log(`deleting utxo ${id}`)
-    if (!this.storage.getById(id)) {
+    if (owner && !owner.isCurrent()) {
+      return
+    }
+    const existing = (owner?.storage ?? this.storage).getById(id)
+    if (owner && !owner.isCurrent()) {
+      return
+    }
+    if (!existing) {
       console.log(`id not found in UTXO storage ${id}`)
     }
     // TODO: Nobody should be calling this outside of the wallet
-    this.storage.deleteById(id)
+    if (owner && !owner.admitMutation()) {
+      return
+    }
+    const storage = owner?.storage ?? this.storage
+    storage.deleteById(id)
   }
 
   // Warning, this should only be used during initial setup to ensure the

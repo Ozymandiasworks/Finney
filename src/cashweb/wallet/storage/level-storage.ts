@@ -55,6 +55,68 @@ function isExactJsonInteger(value: string): boolean {
 type CausedFailure = Error & { cause: unknown }
 type OperationFailure = CausedFailure & { operation: string }
 
+type WalletPutAdmission = Readonly<{ id: UtxoId; satoshis: number }>
+const requiresPutNumberSource =
+  typeof (JSON as JSON & { rawJSON?: unknown }).rawJSON === 'function'
+
+function describePutAdmission(
+  id: UtxoId,
+  value: string,
+): WalletPutAdmission | undefined {
+  const invalidNumberHolders = new WeakSet<object>()
+  const snapshot: unknown = JSON.parse(value, function (
+    this: object,
+    key: string,
+    field: unknown,
+    context?: { source?: string },
+  ) {
+    if (
+      (key === 'outputIndex' || key === 'satoshis') &&
+      typeof field === 'number'
+    ) {
+      const source = context?.source
+      if (
+        typeof source === 'string'
+          ? !isExactJsonInteger(source)
+          : requiresPutNumberSource
+      ) {
+        invalidNumberHolders.add(this)
+      }
+    }
+    return field
+  })
+  if (
+    snapshot === null ||
+    typeof snapshot !== 'object' ||
+    Array.isArray(snapshot) ||
+    invalidNumberHolders.has(snapshot)
+  ) {
+    return undefined
+  }
+  const hasOwn = Object.prototype.hasOwnProperty
+  if (
+    !hasOwn.call(snapshot, 'txId') ||
+    !hasOwn.call(snapshot, 'outputIndex') ||
+    !hasOwn.call(snapshot, 'satoshis')
+  ) {
+    return undefined
+  }
+  const { txId, outputIndex, satoshis } = snapshot as Record<string, unknown>
+  if (
+    typeof txId !== 'string' ||
+    typeof outputIndex !== 'number' ||
+    !Number.isSafeInteger(outputIndex) ||
+    outputIndex < 0 ||
+    typeof satoshis !== 'number' ||
+    !Number.isSafeInteger(satoshis) ||
+    satoshis < 0 ||
+    calcUtxoId({ txId, outputIndex }) !== id
+  ) {
+    return undefined
+  }
+  return Object.freeze({ id, satoshis })
+}
+
 type ScriptOutput = { row: Utxo; value: string }
 
 function snapshotPrivateKey(key: unknown): PrivateKey {
@@ -860,10 +922,22 @@ export class LevelUtxoStore implements UtxoStore {
   }
 
   put(outpoint: Utxo): void {
+    void this.admitPut(outpoint, false)
+  }
+
+  // A receipt describes the queued snapshot. Undefined means tombstoned.
+  putWithAdmission(outpoint: Utxo): WalletPutAdmission | undefined {
+    return this.admitPut(outpoint, true)
+  }
+
+  private admitPut(
+    outpoint: Utxo,
+    describe: boolean,
+  ): WalletPutAdmission | undefined {
     this.assertMutationAdmission()
     const index = calcUtxoId(outpoint)
     if (this.deletedUtxos.has(index)) {
-      return
+      return undefined
     }
     const value = JSON.stringify(outpoint)
     if (typeof value !== 'string') {
@@ -872,12 +946,17 @@ export class LevelUtxoStore implements UtxoStore {
     // Serialization may invoke object code. Recheck before accepting work.
     this.assertMutationAdmission()
     if (this.deletedUtxos.has(index)) {
-      return
+      return undefined
+    }
+    const admission = describe ? describePutAdmission(index, value) : undefined
+    if (describe && admission === undefined) {
+      throw new Error('Invalid wallet put admission snapshot')
     }
     const db = this.db
     this.eagerMutationRevision = Symbol()
     this.cache.set(index, outpoint)
     void this.enqueue('put', () => db.put(index, value))
+    return admission
   }
 
   freezeById(utxoId: UtxoId): void {

@@ -576,7 +576,7 @@ export class Wallet {
     }
     const candidates = utxos.map(({ txId, outputIndex, address }) => {
       const id = calcUtxoId({ txId, outputIndex })
-      const cached = unfreeze ? storage.getById(id) : undefined
+      const cached = storage.getById(id)
       return {
         id,
         address,
@@ -603,23 +603,30 @@ export class Wallet {
         const isUnspent = currentByAddress.get(address)?.has(id) === true
         if (isUnspent) {
           console.log('UTXO is valid', id)
-          if (
-            cached &&
-            storage.getById(id) === cached &&
-            cached.address === address &&
-            cached.txId === txId &&
-            cached.outputIndex === outputIndex
-          ) {
-            assertCurrent()
-            this.unfreezeUtxo(id)
+          if (!unfreeze) {
+            return true
           }
-          return true
         }
-
-        console.log('UTXO no longer unspent, deleting local UTXO', id)
         assertCurrent()
-        storage.deleteById(id)
-        return false
+        if (
+          !cached ||
+          storage.getById(id) !== cached ||
+          cached.address !== address ||
+          cached.txId !== txId ||
+          cached.outputIndex !== outputIndex
+        ) {
+          return isUnspent
+        }
+        if (!isUnspent) {
+          console.log('UTXO no longer unspent, deleting local UTXO', id)
+        }
+        assertCurrent()
+        if (isUnspent) {
+          this.unfreezeUtxo(id)
+        } else {
+          storage.deleteById(id)
+        }
+        return isUnspent
       },
     )
     assertCurrent()

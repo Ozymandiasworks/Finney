@@ -1003,6 +1003,7 @@ export class RelayClient extends ReadOnlyRelayClient {
     assert(wallet, 'Attempting to delete a message with no wallet available')
 
     const walletBinding = this.stampRestorationWalletBinding
+    const authBinding = this.stampProofAuthBinding
     const restorationBinding = wallet.stampRestorationBinding
     const storage = wallet.storage
     const walletNetwork = wallet.networkName
@@ -1021,6 +1022,7 @@ export class RelayClient extends ReadOnlyRelayClient {
           this.messageStore === messageStore &&
           this.url === relayUrl &&
           this.networkName === relayNetwork &&
+          this.stampProofAuthBinding === authBinding &&
           this.token === token,
         'Message deletion context changed',
       )
@@ -1033,16 +1035,15 @@ export class RelayClient extends ReadOnlyRelayClient {
     // Send utxos to a change address
     const randomChangeIdx = (wallet.changeKeys.length * Math.random()) << 0
     const changeKey = wallet.changeKeys[randomChangeIdx]
-    assertOwnerCurrent?.()
-    await wallet.forwardUTXOsToPubkey({
-      utxos: message.message.outpoints,
-      pubkey: changeKey.privKey.toPublicKey(),
-    })
+    const utxos = message.message.outpoints
+    const pubkey = changeKey.privKey.toPublicKey()
+    assertCurrent()
+    await wallet.forwardUTXOsToPubkey({ utxos, pubkey })
     assertCurrent()
     const address = wallet.myAddress
     assert(address, 'Missing address? Wallet not loaded.')
     const url = `${relayUrl}/messages/${this.toAPIAddress(address)}`
-    assertOwnerCurrent?.()
+    assertCurrent()
     await axios({
       method: 'delete',
       url,

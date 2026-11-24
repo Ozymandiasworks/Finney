@@ -18,15 +18,18 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
   private endRequested = false
   private failure?: Error & { cleanupError?: Error }
   private readonly assertReadAdmission?: () => void
+  private readonly requireKeyBinding: boolean
 
   constructor(
     db: MessageDatabase,
     lastServerTimeKey: string,
     assertReadAdmission?: () => void,
+    requireKeyBinding = false,
   ) {
     this.db = db
     this.lastServerTimeKey = lastServerTimeKey
     this.assertReadAdmission = assertReadAdmission
+    this.requireKeyBinding = requireKeyBinding
   }
 
   private read(): Promise<{ key?: string; value?: string }> {
@@ -129,6 +132,15 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
           }
         } catch {
           return await this.fail('Invalid stored message')
+        }
+        if (
+          this.requireKeyBinding &&
+          (typeof record.key !== 'string' ||
+            record.key.length === 0 ||
+            !Object.prototype.hasOwnProperty.call(message, 'index') ||
+            message.index !== record.key)
+        ) {
+          continue
         }
         return { done: false, value: message }
       }

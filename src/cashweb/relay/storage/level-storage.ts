@@ -318,6 +318,15 @@ export class LevelMessageStore implements MessageStore {
     )
   }
 
+  async getKeyBoundIterator(): Promise<AsyncIterableIterator<MessageWrapper>> {
+    return new MessageIterator(
+      this.db,
+      metadataKeys.lastServerTime,
+      () => this.assertNotClosing(),
+      true,
+    )
+  }
+
   /**
    * This will delete everything in the store! Don't call it by accident!
    */

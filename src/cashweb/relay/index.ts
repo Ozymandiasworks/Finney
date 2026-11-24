@@ -2167,21 +2167,27 @@ export class RelayClient extends ReadOnlyRelayClient {
       )
     } catch {
       batchFailed = true
-      console.error('Unable to process relay receipt batch')
+      if (isCurrent()) {
+        console.error('Unable to process relay receipt batch')
+      }
     }
     assertCurrent()
     const savedMessages = finalizedMessages.filter(Boolean)
     if (!batchFailed || savedMessages.length > 0) {
       try {
         this.events.emit('receivedMessages', savedMessages)
-      } catch (err) {
-        console.error('Unable to deserialize message:', getErrorMessage(err))
+      } catch {
+        if (isCurrent()) {
+          console.error('Unable to notify received relay messages')
+        }
       }
     }
     assertCurrent()
     // Sanity check after downloading in case relay server was ultimately out of sync with blockchain somehow.
     void wallet?.updateAllOutpoints().catch(() => {
-      console.error('Unable to reconcile wallet outpoints after relay refresh')
+      if (isCurrent()) {
+        console.error('Unable to reconcile wallet outpoints after relay refresh')
+      }
     })
     assertCurrent()
   }

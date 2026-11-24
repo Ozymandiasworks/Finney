@@ -863,7 +863,7 @@ export class Wallet {
       const id = calcUtxoId(passedInUtxo)
       const storedOutpoint = storage.getById(id)
       const outpoint: BuildableUtxo | undefined = storedOutpoint
-        ? storedOutpoint
+        ? { ...storedOutpoint }
         : allowUnstoredUtxos
         ? ({ ...passedInUtxo } as BuildableUtxo)
         : undefined
@@ -916,6 +916,18 @@ export class Wallet {
     )
     assert(chronikClient, 'missing client in forwardUTXOsToPubkey')
     assert(isCurrent(), 'Wallet context changed before forwarding submission')
+    const assertSelectedRow = (id: string, expected: Utxo | undefined) => {
+      assert(isCurrent())
+      const current = storage.getById(id)
+      assert(
+        current === expected && (!current || calcUtxoId(current) === id),
+        'Wallet outpoint changed during forwarding',
+      )
+      assert(isCurrent())
+    }
+    for (const [id, expected] of cleanupRows) {
+      assertSelectedRow(id, expected)
+    }
 
     try {
       const receipt: unknown = await chronikClient.broadcastTx(txHex)
@@ -933,17 +945,11 @@ export class Wallet {
     const cleanupReceipts: Promise<boolean>[] = []
     let admissionFailed = false
     try {
-      const assertCleanupRow = (id: string, expected: Utxo | undefined) => {
-        assert(isCurrent())
-        const current = storage.getById(id)
-        assert(current === expected && (!current || calcUtxoId(current) === id))
-        assert(isCurrent())
+      for (const [id, expected] of cleanupRows) {
+        assertSelectedRow(id, expected)
       }
       for (const [id, expected] of cleanupRows) {
-        assertCleanupRow(id, expected)
-      }
-      for (const [id, expected] of cleanupRows) {
-        assertCleanupRow(id, expected)
+        assertSelectedRow(id, expected)
         const admission = deleteByIdWithReceipt.call(storage, id)
         const settlement = admission?.settlement
         assert(settlement && typeof settlement.then === 'function')

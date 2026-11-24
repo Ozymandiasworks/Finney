@@ -56,6 +56,13 @@ type CausedFailure = Error & { cause: unknown }
 type OperationFailure = CausedFailure & { operation: string }
 
 type WalletPutAdmission = Readonly<{ id: UtxoId; satoshis: number }>
+type ContextualWalletPutAdmission =
+  | { state: 'tombstoned' }
+  | { state: 'superseded-before-admission' }
+  | { state: 'admitted'; admission: WalletPutAdmission }
+
+const putSuperseded = Symbol()
+
 const requiresPutNumberSource =
   typeof (JSON as JSON & { rawJSON?: unknown }).rawJSON === 'function'
 
@@ -930,10 +937,41 @@ export class LevelUtxoStore implements UtxoStore {
     return this.admitPut(outpoint, true)
   }
 
+  // isCurrent is a trusted synchronous read of the caller's captured binding.
+  putWithContextualAdmission(
+    outpoint: Utxo,
+    isCurrent: () => boolean,
+  ): ContextualWalletPutAdmission {
+    if (typeof isCurrent !== 'function') {
+      throw new TypeError('Wallet put owner check is required')
+    }
+    const admission = this.admitPut(outpoint, true, isCurrent)
+    if (admission === putSuperseded) {
+      return { state: 'superseded-before-admission' }
+    }
+    if (admission === undefined) {
+      return { state: 'tombstoned' }
+    }
+    return { state: 'admitted', admission }
+  }
+
   private admitPut(
     outpoint: Utxo,
     describe: boolean,
-  ): WalletPutAdmission | undefined {
+  ): WalletPutAdmission | undefined
+  private admitPut(
+    outpoint: Utxo,
+    describe: true,
+    isCurrent: () => boolean,
+  ): WalletPutAdmission | typeof putSuperseded | undefined
+  private admitPut(
+    outpoint: Utxo,
+    describe: boolean,
+    isCurrent?: () => boolean,
+  ): WalletPutAdmission | typeof putSuperseded | undefined {
+    if (isCurrent && isCurrent() !== true) {
+      return putSuperseded
+    }
     this.assertMutationAdmission()
     const index = calcUtxoId(outpoint)
     if (this.deletedUtxos.has(index)) {
@@ -953,6 +991,9 @@ export class LevelUtxoStore implements UtxoStore {
       throw new Error('Invalid wallet put admission snapshot')
     }
     const db = this.db
+    if (isCurrent && isCurrent() !== true) {
+      return putSuperseded
+    }
     this.eagerMutationRevision = Symbol()
     this.cache.set(index, outpoint)
     void this.enqueue('put', () => db.put(index, value))

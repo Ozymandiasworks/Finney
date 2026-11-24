@@ -100,6 +100,7 @@ export class Wallet {
   >()
   chronikPollingTimer: ReturnType<typeof setInterval> | undefined
   chronikPollingInFlight = false
+  private pendingPollingRefreshes = 0
   private chronikPollingOwner: ChronikPollingOwner | undefined
   private chronikListenerInit: symbol | undefined
   private chronikListenerDispatch: symbol | undefined
@@ -524,21 +525,26 @@ export class Wallet {
         isCurrentWallet(),
     }
 
+    let inFlight = false
     const refresh = async () => {
       if (!owner.isCurrent()) {
         this.stopChronikPollingFallback(owner)
         return
       }
-      if (this.chronikPollingInFlight) {
+      if (inFlight) {
         return
       }
+      inFlight = true
+      this.pendingPollingRefreshes++
       this.chronikPollingInFlight = true
       try {
         await this.updateHDUTXOs(owner.isCurrent)
       } catch (err) {
         console.error('Chronik HTTP polling refresh failed', err)
       } finally {
-        this.chronikPollingInFlight = false
+        inFlight = false
+        this.pendingPollingRefreshes--
+        this.chronikPollingInFlight = this.pendingPollingRefreshes > 0
       }
     }
 

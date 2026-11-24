@@ -38,6 +38,20 @@ const metadataKeys = {
 
 const currentSchemaVersion = 1
 
+// JSON.parse can round a fractional value to an integer or underflow to zero.
+function isExactJsonInteger(value: string): boolean {
+  const [coefficient, exponent = '0'] = String(value)
+    .trim()
+    .toLowerCase()
+    .split('e')
+  const [whole, fraction = ''] = coefficient.split('.')
+  const decimalPlaces = fraction.length - Number(exponent)
+  return (
+    decimalPlaces <= 0 ||
+    !/[1-9]/.test((whole + fraction).slice(-decimalPlaces))
+  )
+}
+
 type CausedFailure = Error & { cause: unknown }
 type OperationFailure = CausedFailure & { operation: string }
 
@@ -304,7 +318,7 @@ export class LevelUtxoStore implements UtxoStore {
       this.openedDb = await openProviderDatabase(this.utxoDbLocation)
       this.openedMetadataDb = await openProviderDatabase(this.metadataDbLocation)
       const dbSchemaVersion = await this.getSchemaVersion()
-      if (!dbSchemaVersion) {
+      if (dbSchemaVersion === 0) {
         await this.setSchemaVersion(currentSchemaVersion)
       } else if (dbSchemaVersion < currentSchemaVersion) {
         console.warn('Outdated DB, may need migration')
@@ -899,15 +913,26 @@ export class LevelUtxoStore implements UtxoStore {
     }
 
     const db = this.getMetadataDatabase()
+    let value: string
     try {
-      const valueString: string = await db.get(metadataKeys.schemaVersion)
-      return JSON.parse(valueString)
+      value = await db.get(metadataKeys.schemaVersion)
     } catch (err: any) {
       if (err !== null && typeof err === 'object' && err.type === 'NotFoundError') {
         return 0
       }
       throw err
     }
+
+    const version: unknown = JSON.parse(value)
+    if (
+      typeof version !== 'number' ||
+      !Number.isSafeInteger(version) ||
+      version < 0 ||
+      !isExactJsonInteger(value)
+    ) {
+      throw new Error('Invalid stored wallet schema version')
+    }
+    return version
   }
 
   private async setSchemaVersion(schemaVersion: number) {

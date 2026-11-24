@@ -1045,7 +1045,13 @@ export class LevelUtxoStore implements UtxoStore {
       throw err
     }
 
-    const version: unknown = JSON.parse(value)
+    let version: unknown
+    try {
+      version = JSON.parse(value)
+    } catch {
+      // Decoder errors may include the stored value.
+      throw new SyntaxError('Invalid stored wallet schema version')
+    }
     if (
       typeof version !== 'number' ||
       !Number.isSafeInteger(version) ||

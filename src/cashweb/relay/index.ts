@@ -714,8 +714,15 @@ export class RelayClient extends ReadOnlyRelayClient {
       const canReceive = () => !closed && ownsSocket() && isCurrent()
       const onMessage = (event: WebSocket.MessageEvent) => {
         if (!canReceive()) return
-        const buffer = event.data as ArrayBuffer
-        const message = Message.deserializeBinary(new Uint8Array(buffer))
+        let message: Message
+        try {
+          const buffer = event.data as ArrayBuffer
+          message = Message.deserializeBinary(new Uint8Array(buffer))
+        } catch {
+          if (canReceive()) console.error('Unable to decode relay receipt')
+          return
+        }
+        if (!canReceive()) return
         this.receiveAndSaveMessage(message, receiptContext)
           .then(finalizedMessage => {
             if (finalizedMessage && isCurrent()) {

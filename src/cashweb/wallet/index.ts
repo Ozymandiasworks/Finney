@@ -77,7 +77,6 @@ export class Wallet {
   numAddresses: number
   numChangeAddresses: number
   chronikClient: ChronikClient | undefined
-  private chronikClientBinding = Symbol()
   private restorationBinding = Symbol()
   chronikWs: WsEndpoint | undefined
   _xPrivKey: HDPrivateKey | undefined
@@ -115,7 +114,6 @@ export class Wallet {
   }) {
     const clientChanged = this.chronikClient !== chronikClient
     if (clientChanged) {
-      this.chronikClientBinding = Symbol()
       this.restorationBinding = Symbol()
     }
     if (clientChanged || this.chronikWs !== chronikWs) {
@@ -516,34 +514,35 @@ export class Wallet {
   }
 
   async updateAllOutpoints() {
-    const storage = this.storage
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
     const candidates = [...storage.getUtxoMap().values()]
       .filter(utxo => !utxo.frozen)
       .map(utxo => ({ utxo, id: calcUtxoId(utxo), address: utxo.address }))
     const utxoIds = candidates.map(({ id }) => id)
     console.log(`Checking UTXOs ${utxoIds}`)
     try {
-      const chronikClient = this.chronikClient
-      const chronikClientBinding = this.chronikClientBinding
       const currentByAddress = await this.readLiveOutpointIds(
         candidates.map(({ address }) => address),
         chronikClient,
       )
       for (const { utxo, id, address } of candidates) {
+        if (!isCurrent()) {
+          return
+        }
         if (currentByAddress.get(address)?.has(id)) {
           continue
         }
         const current = storage.getById(id)
         if (
-          this.storage !== storage ||
           current !== utxo ||
           current.frozen ||
           current.address !== address ||
-          calcUtxoId(current) !== id ||
-          this.chronikClient !== chronikClient ||
-          this.chronikClientBinding !== chronikClientBinding
+          calcUtxoId(current) !== id
         ) {
           continue
+        }
+        if (!isCurrent()) {
+          return
         }
         storage.deleteById(id)
         console.log('Removed stale local UTXO', id)

@@ -163,7 +163,7 @@ export class Wallet {
     const t0 = Date.now()
     this.initAddresses()
     const initAddressTime = Date.now()
-    await this.updateHDUTXOs()
+    await this.updateHDUTXOs(isCurrent)
     const updateUTXOTime = Date.now()
     if (!isCurrent()) {
       return

@@ -524,7 +524,11 @@ export class Wallet {
       const currentByAddress = await this.readLiveOutpointIds(
         candidates.map(({ address }) => address),
         chronikClient,
+        isCurrent,
       )
+      if (!currentByAddress) {
+        return
+      }
       for (const { utxo, id, address } of candidates) {
         if (!isCurrent()) {
           return
@@ -556,11 +560,15 @@ export class Wallet {
   private async readLiveOutpointIds(
     addresses: string[],
     chronikClient: ChronikClient | undefined,
+    isCurrent: () => boolean,
   ) {
     assert(chronikClient, 'missing client in checkAndFixUtxos')
     // Validate all address responses before mutating the wallet.
     const currentByAddress = new Map<string, Set<string>>()
     for (const address of new Set(addresses)) {
+      if (!isCurrent()) {
+        return undefined
+      }
       const response = await chronikClient.address(address).utxos()
       currentByAddress.set(address, new Set(parseLiveUtxoIds(response)))
     }
@@ -595,7 +603,11 @@ export class Wallet {
     const currentByAddress = await this.readLiveOutpointIds(
       candidates.map(({ address }) => address),
       chronikClient,
+      isCurrent,
     )
+    if (!currentByAddress) {
+      throw new ObsoleteUtxoValidationError()
+    }
     assertCurrent()
 
     const results = candidates.map(

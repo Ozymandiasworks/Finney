@@ -370,12 +370,13 @@ export class Wallet {
       assert(addressData, `missing addressData for pkh ${pkh}`)
       const { address, privKey } = addressData
       const isAddressCurrent = () =>
+        (!isCurrentPoll || isCurrentPoll()) &&
         isCurrent() &&
         this.addressDataByPkh.get(pkh) === addressData &&
         addressData.address === address &&
         addressData.privKey === privKey
       const apply = this.prepareOrdinaryScriptRefresh(storage, address)
-      if (isCurrentPoll && !isCurrentPoll()) {
+      if (!isAddressCurrent()) {
         return
       }
       const chronikUtxos = await chronikClient.script('p2pkh', pkh).utxos()

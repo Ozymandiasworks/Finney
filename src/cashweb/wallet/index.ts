@@ -359,8 +359,8 @@ export class Wallet {
     }
   }
 
-  async updateUTXOsFromPkh(pkh: string, isCurrentPoll?: () => boolean) {
-    if (isCurrentPoll && !isCurrentPoll()) {
+  async updateUTXOsFromPkh(pkh: string, isCurrentRefresh?: () => boolean) {
+    if (isCurrentRefresh && !isCurrentRefresh()) {
       return
     }
     const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
@@ -370,7 +370,7 @@ export class Wallet {
       assert(addressData, `missing addressData for pkh ${pkh}`)
       const { address, privKey } = addressData
       const isAddressCurrent = () =>
-        (!isCurrentPoll || isCurrentPoll()) &&
+        (!isCurrentRefresh || isCurrentRefresh()) &&
         isCurrent() &&
         this.addressDataByPkh.get(pkh) === addressData &&
         addressData.address === address &&
@@ -401,11 +401,11 @@ export class Wallet {
     }
   }
 
-  async updateHDUTXOs(isCurrentPoll?: () => boolean) {
+  async updateHDUTXOs(isCurrentRefresh?: () => boolean) {
     // Check HD Wallet
     await P.map(
       this.addressDataByPkh.keys(),
-      pkh => this.updateUTXOsFromPkh(pkh, isCurrentPoll),
+      pkh => this.updateUTXOsFromPkh(pkh, isCurrentRefresh),
       { concurrency: 5 },
     )
   }
@@ -495,7 +495,7 @@ export class Wallet {
       if (!canUseListener()) {
         return
       }
-      return this.addressUpdated(msg)
+      return this.addressUpdated(msg, canUseListener)
     }
 
     // Current Chronik requires the websocket to be open before we register
@@ -713,7 +713,7 @@ export class Wallet {
     }
   }
 
-  async addressUpdated(msg: WsMsgClient) {
+  async addressUpdated(msg: WsMsgClient, isCurrentListener?: () => boolean) {
     switch (msg.type) {
       case 'Tx':
         switch (msg.msgType) {
@@ -727,7 +727,7 @@ export class Wallet {
           case 'TX_INVALIDATED':
             // Refresh all watched scripts because the tx may no longer be a
             // valid source of wallet UTXOs.
-            await this.updateHDUTXOs()
+            await this.updateHDUTXOs(isCurrentListener)
             return
           default:
             return

@@ -483,7 +483,9 @@ export class Wallet {
       })
       await apply(utxos, isAddressCurrent)
     } catch (err) {
-      console.error('error in updateUTXOsFromPkh', err, pkh)
+      if (!isCurrentRefresh || (isCurrentRefresh() && isCurrent())) {
+        console.error('error in updateUTXOsFromPkh', err, pkh)
+      }
     }
   }
 
@@ -540,7 +542,9 @@ export class Wallet {
       try {
         await this.updateHDUTXOs(owner.isCurrent)
       } catch (err) {
-        console.error('Chronik HTTP polling refresh failed', err)
+        if (owner.isCurrent()) {
+          console.error('Chronik HTTP polling refresh failed', err)
+        }
       } finally {
         inFlight = false
         this.pendingPollingRefreshes--

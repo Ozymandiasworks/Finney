@@ -353,6 +353,7 @@ export class LevelUtxoStore implements UtxoStore {
   private loading = false
   private pending: Promise<void> = Promise.resolve()
   private eagerMutationRevision = Symbol()
+  private iteratorOwner = Symbol()
   private closeAttempt?: Promise<void>
   private operationFailure?: OperationFailure
   private outpointsCloseFailure?: CausedFailure
@@ -511,6 +512,7 @@ export class LevelUtxoStore implements UtxoStore {
       return this.closeAttempt
     }
     this.closing = true
+    this.iteratorOwner = Symbol()
     const attempt = this.finishClose()
     this.closeAttempt = attempt
     void attempt.then(
@@ -1066,12 +1068,22 @@ export class LevelUtxoStore implements UtxoStore {
     return this.cache
   }
 
+  private ownedOutpointIterator(onlyFrozen: boolean): OutpointIterator {
+    const db = this.db
+    const owner = this.iteratorOwner
+    return new OutpointIterator(db, onlyFrozen, () => {
+      if (this.iteratorOwner !== owner) {
+        throw new Error('Wallet outpoint iterator owner is closed')
+      }
+    })
+  }
+
   async utxosIter(): Promise<AsyncIterableIterator<Utxo>> {
-    return new OutpointIterator(this.db, false)
+    return this.ownedOutpointIterator(false)
   }
 
   async frozenUtxosIter(): Promise<AsyncIterableIterator<Utxo>> {
-    return new OutpointIterator(this.db, true)
+    return this.ownedOutpointIterator(true)
   }
 
   loadData(): Promise<void> {

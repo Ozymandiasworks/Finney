@@ -18,13 +18,18 @@ export class OutpointIterator implements AsyncIterableIterator<Utxo> {
   private endRequested = false
   private failure?: Error & { cleanupError?: Error }
 
-  constructor(db: OutpointDatabase, onlyFrozen = false) {
+  constructor(
+    db: OutpointDatabase,
+    onlyFrozen = false,
+    private readonly assertReadAdmission?: () => void,
+  ) {
     this.db = db
     this.onlyFrozen = onlyFrozen
   }
 
   private read(): Promise<{ key?: string; value?: string }> {
     return new Promise((resolve, reject) => {
+      this.assertReadAdmission?.()
       this.cursor!.next((error, key, value) => {
         if (error) {
           reject(new Error('Unable to read outpoint iterator'))
@@ -89,6 +94,7 @@ export class OutpointIterator implements AsyncIterableIterator<Utxo> {
       }
       if (!this.cursor) {
         try {
+          this.assertReadAdmission?.()
           this.cursor = this.db.iterator({})
         } catch {
           this.failure = new Error('Unable to open outpoint iterator')

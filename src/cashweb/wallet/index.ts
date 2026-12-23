@@ -1,7 +1,7 @@
 import P from 'bluebird'
 import assert from 'assert'
 
-import { calcUtxoId } from './helpers'
+import { calcUtxoId, parseLiveUtxoIds, selectUnspentUtxoIds } from './helpers'
 
 import {
   Address,
@@ -43,8 +43,42 @@ function shuffleArray(arr: unknown[]) {
 type PrivateKeyData = { privKey: PrivateKey }
 type AddressData = { address: string; change: boolean } & PrivateKeyData
 type AddressGenerator = (txnNumber: number) => (output: number) => PublicKey
+type ChronikPollingOwner = {
+  revoked: boolean
+  isCurrent: () => boolean
+}
+type ListenerTransactionRun = {
+  isCurrent: () => boolean
+  enteredMutation: boolean
+}
+type WalletMutationOwner = {
+  storage: UtxoStore
+  isCurrent: () => boolean
+  admitMutation: () => boolean
+}
 // UnspendOutpout.fromObject can work with this
 type BuildableUtxo = Utxo & { script?: string }
+
+class ObsoleteUtxoValidationError extends Error {
+  constructor() {
+    super('Wallet context changed during UTXO validation')
+    this.name = 'ObsoleteUtxoValidationError'
+  }
+}
+
+class ForwardingSubmissionUnknownError extends Error {
+  constructor(readonly txid: string) {
+    super('Forwarding transaction submission outcome is unknown')
+    this.name = 'ForwardingSubmissionUnknownError'
+  }
+}
+
+class ForwardingCleanupPendingError extends Error {
+  constructor(readonly acceptedTxid: string) {
+    super('Forwarding transaction accepted. Local cleanup needs reconciliation.')
+    this.name = 'ForwardingCleanupPendingError'
+  }
+}
 
 export class Wallet {
   storage: UtxoStore
@@ -52,6 +86,7 @@ export class Wallet {
   numAddresses: number
   numChangeAddresses: number
   chronikClient: ChronikClient | undefined
+  private restorationBinding = Symbol()
   chronikWs: WsEndpoint | undefined
   _xPrivKey: HDPrivateKey | undefined
   _identityPrivKey: PrivateKey | undefined
@@ -59,8 +94,16 @@ export class Wallet {
   changeKeys: PrivateKeyData[] = []
   addressDataByPkh: Map<string, AddressData> = new Map()
   txIdHandled: Set<string> = new Set()
+  private listenerTransactions = new WeakMap<
+    Set<string>,
+    Map<string, ListenerTransactionRun>
+  >()
   chronikPollingTimer: ReturnType<typeof setInterval> | undefined
   chronikPollingInFlight = false
+  private pendingPollingRefreshes = 0
+  private chronikPollingOwner: ChronikPollingOwner | undefined
+  private chronikListenerInit: symbol | undefined
+  private chronikListenerDispatch: symbol | undefined
 
   constructor(
     storage: UtxoStore,
@@ -83,23 +126,38 @@ export class Wallet {
     chronikClient: ChronikClient
     chronikWs: WsEndpoint
   }) {
+    const clientChanged = this.chronikClient !== chronikClient
+    if (clientChanged) {
+      this.restorationBinding = Symbol()
+    }
+    if (clientChanged || this.chronikWs !== chronikWs) {
+      const pollingOwner = this.chronikPollingOwner
+      if (pollingOwner) {
+        pollingOwner.revoked = true
+      }
+      this.chronikListenerInit = undefined
+      this.chronikListenerDispatch = undefined
+    }
     this.chronikClient = chronikClient
     this.chronikWs = chronikWs
   }
 
-  setXPrivKey(xPrivKey: HDPrivateKey) {
-    this._xPrivKey = xPrivKey
+  setXPrivKey(xPrivKey: HDPrivateKey): Promise<void> {
+    this.restorationBinding = Symbol()
     // TODO: we're just using the first key in the HD addresses for now
     // so that it'll be compatible (mostly) with other HD wallets.
     // We should do something to allow revocations in the future.
-    this._identityPrivKey = xPrivKey
+    const identityPrivKey = xPrivKey
       .deriveChild(44, true)
       .deriveChild(899, true)
       .deriveChild(0, true)
       .deriveChild(0)
       .deriveChild(0).privateKey
 
-    this.init()
+    this._xPrivKey = xPrivKey
+    this._identityPrivKey = identityPrivKey
+
+    return this.init()
   }
 
   async init() {
@@ -107,15 +165,33 @@ export class Wallet {
     if (!this.xPrivKey) {
       return
     }
+    const listenerInit = Symbol()
+    this.chronikListenerInit = listenerInit
+    const chronikWs = this.chronikWs
+    const { isCurrent: isCurrentWallet } = this.captureOutpointLookup()
+    const isCurrent = () =>
+      this.chronikListenerInit === listenerInit &&
+      this.chronikWs === chronikWs &&
+      isCurrentWallet()
     this.txIdHandled = new Set()
     const t0 = Date.now()
     this.initAddresses()
     const initAddressTime = Date.now()
-    await this.updateHDUTXOs()
+    await this.updateHDUTXOs(isCurrent)
     const updateUTXOTime = Date.now()
+    if (!isCurrent()) {
+      return
+    }
     try {
-      await this.startListeners()
+      await this.startListenersOn(chronikWs, isCurrent)
+      if (!isCurrent()) {
+        return
+      }
+      this.stopChronikPollingFallback()
     } catch (err) {
+      if (!isCurrent()) {
+        return
+      }
       console.warn(
         'Chronik WebSocket unavailable; using HTTP UTXO polling fallback',
         err,
@@ -134,6 +210,10 @@ export class Wallet {
 
   get identityPrivKey() {
     return this._identityPrivKey
+  }
+
+  get stampRestorationBinding() {
+    return this.restorationBinding
   }
 
   initAddresses() {
@@ -188,57 +268,112 @@ export class Wallet {
     address: string
     utxos: Utxo[]
   }) {
-    const ids = utxos.map(output => calcUtxoId(output))
-    const foundIds = []
+    const { storage, isCurrent } = this.captureOutpointLookup()
+    const apply = this.prepareOrdinaryScriptRefresh(storage, address)
+    await apply(utxos, isCurrent)
+  }
 
-    // Remove missing utxos
-    const utxoMap = this.storage.getUtxoMap()
-    for (const [utxoId, utxo] of utxoMap) {
-      if (utxo.address !== address) {
-        continue
-      }
-      const index = ids.indexOf(utxoId)
-      foundIds.push(utxoId)
-      if (index !== -1) {
-        continue
-      }
-      ids.splice(index, 1)
-      this.deleteUtxo(utxoId)
-    }
+  private prepareOrdinaryScriptRefresh(storage: UtxoStore, address: string) {
+    assert(
+      typeof storage.prepareOrdinaryScriptRefresh === 'function',
+      'Wallet store does not support ordinary script refresh',
+    )
+    return storage.prepareOrdinaryScriptRefresh(address)
+  }
 
-    // Add new unspent UTXO
-    for (const utxo of utxos) {
-      const utxoId = calcUtxoId(utxo)
-      if (foundIds.includes(utxoId)) {
-        continue
-      }
-      this.putUtxo(utxo)
+  private captureOutpointLookup() {
+    const storage = this.storage
+    const chronikClient = this.chronikClient
+    const binding = this.restorationBinding
+    return {
+      storage,
+      chronikClient,
+      isCurrent: () =>
+        this.storage === storage &&
+        this.chronikClient === chronikClient &&
+        this.restorationBinding === binding,
     }
   }
 
-  async updateUTXOsFromTxid(txid: string) {
-    // FIXME: Chronik sends out subscription hits on the same txid multiple
-    // times if there are multiple addresses on it that you've subscribed to. it
-    // causes a bunch of log spam. We don't need to handle them multiple times.
-    if (this.txIdHandled.has(txid)) {
+  updateUTXOsFromTxid(txid: string) {
+    return this.updateUTXOsFromTxidForOwner(txid)
+  }
+
+  private async updateUTXOsFromTxidForOwner(
+    txid: string,
+    isCurrentListener?: () => boolean,
+  ) {
+    // Chronik can send the same transaction for several subscribed addresses.
+    if (isCurrentListener?.() === false) {
       return
     }
-    this.txIdHandled.add(txid)
+    const handled = this.txIdHandled
+    let pending = this.listenerTransactions.get(handled)
+    if (handled.has(txid)) {
+      const previous = pending?.get(txid)
+      if (
+        !isCurrentListener ||
+        !previous ||
+        previous.enteredMutation ||
+        previous.isCurrent()
+      ) {
+        return
+      }
+    }
+    const {
+      storage,
+      chronikClient,
+      isCurrent: isCurrentWallet,
+    } = this.captureOutpointLookup()
+    const addressDataByPkh = this.addressDataByPkh
+    const isCurrent = () =>
+      isCurrentWallet() &&
+      this.txIdHandled === handled &&
+      this.addressDataByPkh === addressDataByPkh &&
+      isCurrentListener?.() !== false
+    const claim = isCurrentListener ? { isCurrent, enteredMutation: false } : undefined
+    if (claim) {
+      if (!pending) {
+        pending = new Map()
+        this.listenerTransactions.set(handled, pending)
+      }
+      pending.set(txid, claim)
+    }
+    handled.add(txid)
+
+    const isCurrentRun = () => isCurrent() && (!claim || pending?.get(txid) === claim)
+    const owner = claim && {
+      storage,
+      isCurrent: isCurrentRun,
+      admitMutation: () => {
+        if (!isCurrentRun()) {
+          return false
+        }
+        claim.enteredMutation = true
+        return true
+      },
+    }
+    let completed = false
     try {
-      const chronikClient = this.chronikClient
       assert(chronikClient, 'missing client in updateUTXOsFromTxid')
       const tx = await chronikClient.tx(txid)
-      // Add new outputs that we subscribed tol
+      if (!isCurrentRun()) {
+        return
+      }
+      // Add new outputs for subscribed addresses.
       for (const [outIdx, txOutput] of tx.outputs.entries()) {
+        if (owner && !isCurrentRun()) {
+          return
+        }
         const script = Script.fromHex(txOutput.outputScript)
         if (!script.isPublicKeyHashOut()) {
           continue
         }
         const pkh = script.getPublicKeyHash().toString('hex')
-        if (!this.addressDataByPkh.has(pkh)) {
+        if (!addressDataByPkh.has(pkh)) {
           continue
         }
-        const addressData = this.addressDataByPkh.get(pkh)
+        const addressData = addressDataByPkh.get(pkh)
         assert(addressData, `missing addressData for pkh ${pkh}`)
         const utxo: Utxo = {
           txId: txid,
@@ -248,11 +383,24 @@ export class Wallet {
           address: addressData.address,
           privKey: addressData.privKey,
         }
-        this.putUtxo(utxo)
+        if (owner) {
+          this.putUtxoForOwner(utxo, owner)
+        } else {
+          this.putUtxo(utxo)
+        }
+        if (owner && !isCurrentRun()) {
+          return
+        }
       }
 
+      if (owner && !isCurrentRun()) {
+        return
+      }
       // Delete spent inputs
       for (const txInput of tx.inputs) {
+        if (owner && !isCurrentRun()) {
+          return
+        }
         if (!txInput.outputScript) {
           continue
         }
@@ -261,10 +409,10 @@ export class Wallet {
           continue
         }
         const pkh = script.getPublicKeyHash().toString('hex')
-        if (!this.addressDataByPkh.has(pkh)) {
+        if (!addressDataByPkh.has(pkh)) {
           continue
         }
-        const addressData = this.addressDataByPkh.get(pkh)
+        const addressData = addressDataByPkh.get(pkh)
         assert(addressData, `missing addressData for pkh ${pkh}`)
         const utxo: Utxo = {
           txId: txInput.prevOut.txid,
@@ -275,76 +423,175 @@ export class Wallet {
           privKey: addressData.privKey,
         }
         const utxoId = calcUtxoId(utxo)
-        this.deleteUtxo(utxoId)
+        if (owner) {
+          this.deleteUtxoForOwner(utxoId, owner)
+        } else {
+          this.deleteUtxo(utxoId)
+        }
+        if (owner && !isCurrentRun()) {
+          return
+        }
       }
-    } catch (err) {
-      // make sure we clean up incase we fail and need to run this again.
-      this.txIdHandled.delete(txid)
-      throw err
+      completed = !owner || isCurrentRun()
+    } finally {
+      const ownsClaim = claim && pending?.get(txid) === claim
+      // Keep an admitted prefix bound to the original run after retirement.
+      if (!completed && (!claim || (ownsClaim && (!claim.enteredMutation || isCurrentRun())))) {
+        handled.delete(txid)
+      }
+      if (ownsClaim) {
+        pending?.delete(txid)
+      }
     }
   }
 
-  async updateUTXOsFromPkh(pkh: string) {
-    const chronikClient = this.chronikClient
+  async updateUTXOsFromPkh(pkh: string, isCurrentRefresh?: () => boolean) {
+    if (isCurrentRefresh && !isCurrentRefresh()) {
+      return
+    }
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
     assert(chronikClient, 'missing client in updateUTXOsFromScriptHash')
     try {
       const addressData = this.addressDataByPkh.get(pkh)
       assert(addressData, `missing addressData for pkh ${pkh}`)
+      const { address, privKey } = addressData
+      const isAddressCurrent = () =>
+        (!isCurrentRefresh || isCurrentRefresh()) &&
+        isCurrent() &&
+        this.addressDataByPkh.get(pkh) === addressData &&
+        addressData.address === address &&
+        addressData.privKey === privKey
+      const apply = this.prepareOrdinaryScriptRefresh(storage, address)
+      if (!isAddressCurrent()) {
+        return
+      }
       const chronikUtxos = await chronikClient.script('p2pkh', pkh).utxos()
-      const utxos: Utxo[] = chronikUtxos.utxos.map(utxo => ({
-        txId: utxo.outpoint.txid,
-        outputIndex: utxo.outpoint.outIdx,
-        satoshis: Number(utxo.sats),
-        type: 'p2pkh',
-        address: addressData.address,
-        privKey: addressData.privKey,
-      }))
-      await this.refreshUTXOsByAddr({ address: addressData.address, utxos })
+      if (!isAddressCurrent()) {
+        return
+      }
+      assert(Array.isArray(chronikUtxos.utxos), 'Invalid script UTXO response')
+      const utxos: Utxo[] = chronikUtxos.utxos.map(utxo => {
+        assert(typeof utxo.sats === 'bigint', 'Invalid script UTXO amount')
+        return {
+          txId: utxo.outpoint.txid,
+          outputIndex: utxo.outpoint.outIdx,
+          satoshis: Number(utxo.sats),
+          type: 'p2pkh',
+          address,
+          privKey,
+        }
+      })
+      await apply(utxos, isAddressCurrent)
     } catch (err) {
-      console.error('error in updateUTXOsFromPkh', err, pkh)
+      if (!isCurrentRefresh || (isCurrentRefresh() && isCurrent())) {
+        console.error('error in updateUTXOsFromPkh', err, pkh)
+      }
     }
   }
 
-  async updateHDUTXOs() {
+  async updateHDUTXOs(isCurrentRefresh?: () => boolean) {
     // Check HD Wallet
     await P.map(
       this.addressDataByPkh.keys(),
-      pkh => this.updateUTXOsFromPkh(pkh),
+      pkh => this.updateUTXOsFromPkh(pkh, isCurrentRefresh),
       { concurrency: 5 },
     )
   }
 
-  startChronikPollingFallback(intervalMs = 15000) {
-    if (this.chronikPollingTimer !== undefined) {
+  private stopChronikPollingFallback(owner = this.chronikPollingOwner) {
+    if (this.chronikPollingOwner !== owner) {
       return
     }
+    const timer = this.chronikPollingTimer
+    this.chronikPollingOwner = undefined
+    this.chronikPollingTimer = undefined
+    if (timer !== undefined) {
+      clearInterval(timer)
+    }
+  }
 
+  startChronikPollingFallback(intervalMs = 15000) {
+    if (this.chronikPollingOwner?.isCurrent()) {
+      return
+    }
+    this.stopChronikPollingFallback()
+
+    const { isCurrent: isCurrentWallet } = this.captureOutpointLookup()
+    const chronikWs = this.chronikWs
+    const owner: ChronikPollingOwner = {
+      revoked: false,
+      isCurrent: () =>
+        this.chronikPollingOwner === owner &&
+        !owner.revoked &&
+        this.chronikWs === chronikWs &&
+        isCurrentWallet(),
+    }
+
+    let inFlight = false
     const refresh = async () => {
-      if (this.chronikPollingInFlight) {
+      if (!owner.isCurrent()) {
+        this.stopChronikPollingFallback(owner)
         return
       }
+      if (inFlight) {
+        return
+      }
+      inFlight = true
+      this.pendingPollingRefreshes++
       this.chronikPollingInFlight = true
       try {
-        await this.updateHDUTXOs()
+        await this.updateHDUTXOs(owner.isCurrent)
       } catch (err) {
-        console.error('Chronik HTTP polling refresh failed', err)
+        if (owner.isCurrent()) {
+          console.error('Chronik HTTP polling refresh failed', err)
+        }
       } finally {
-        this.chronikPollingInFlight = false
+        inFlight = false
+        this.pendingPollingRefreshes--
+        this.chronikPollingInFlight = this.pendingPollingRefreshes > 0
       }
     }
 
+    this.chronikPollingOwner = owner
     console.warn(`Chronik HTTP polling fallback active every ${intervalMs} ms`)
     void refresh()
-    this.chronikPollingTimer = setInterval(() => {
-      void refresh()
-    }, intervalMs)
+    if (!owner.isCurrent()) {
+      this.stopChronikPollingFallback(owner)
+      return
+    }
+    try {
+      this.chronikPollingTimer = setInterval(() => {
+        void refresh()
+      }, intervalMs)
+    } catch (err) {
+      this.stopChronikPollingFallback(owner)
+      throw err
+    }
   }
 
-  async startListeners() {
-    const chronikWs = this.chronikWs
+  startListeners(): Promise<void> {
+    return this.startListenersOn(this.chronikWs)
+  }
+
+  private async startListenersOn(
+    chronikWs: WsEndpoint | undefined,
+    isCurrent?: () => boolean,
+  ) {
     assert(chronikWs, 'missing WebSocket client in startListeners')
 
-    chronikWs.onMessage = msg => this.addressUpdated(msg)
+    const listenerDispatch = Symbol()
+    const { isCurrent: isCurrentWallet } = this.captureOutpointLookup()
+    const canUseListener = () =>
+      this.chronikListenerDispatch === listenerDispatch &&
+      this.chronikWs === chronikWs &&
+      isCurrentWallet()
+    this.chronikListenerDispatch = listenerDispatch
+    chronikWs.onMessage = msg => {
+      if (!canUseListener()) {
+        return
+      }
+      return this.addressUpdatedForListener(msg, canUseListener)
+    }
 
     // Current Chronik requires the websocket to be open before we register
     // script subscriptions. The endpoint automatically reconnects and restores
@@ -352,6 +599,9 @@ export class Wallet {
     await chronikWs.waitForOpen()
 
     for (const key of [...this.walletKeys, ...this.changeKeys]) {
+      if (!canUseListener() || isCurrent?.() === false) {
+        return
+      }
       chronikWs.subscribeToScript(
         'p2pkh',
         key.privKey.toAddress().hashBuffer.toString('hex'),
@@ -360,48 +610,135 @@ export class Wallet {
   }
 
   async updateAllOutpoints() {
-    // Check HD Wallet
-    const utxos = [...this.storage.getUtxoMap().values()]
-    await this.fixUtxos(utxos)
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
+    const candidates = [...storage.getUtxoMap().values()]
+      .filter(utxo => !utxo.frozen)
+      .map(utxo => ({ utxo, id: calcUtxoId(utxo), address: utxo.address }))
+    const utxoIds = candidates.map(({ id }) => id)
+    console.log(`Checking UTXOs ${utxoIds}`)
+    try {
+      const currentByAddress = await this.readLiveOutpointIds(
+        candidates.map(({ address }) => address),
+        chronikClient,
+        isCurrent,
+      )
+      if (!currentByAddress) {
+        return
+      }
+      for (const { utxo, id, address } of candidates) {
+        if (!isCurrent()) {
+          return
+        }
+        if (currentByAddress.get(address)?.has(id)) {
+          continue
+        }
+        const current = storage.getById(id)
+        if (
+          current !== utxo ||
+          current.frozen ||
+          current.address !== address ||
+          calcUtxoId(current) !== id
+        ) {
+          continue
+        }
+        if (!isCurrent()) {
+          return
+        }
+        storage.deleteById(id)
+        console.log('Removed stale local UTXO', id)
+      }
+    } catch (err) {
+      console.error('error fixing UTXOs', err, utxoIds)
+      throw err
+    }
+  }
+
+  private async readLiveOutpointIds(
+    addresses: string[],
+    chronikClient: ChronikClient | undefined,
+    isCurrent: () => boolean,
+  ) {
+    assert(chronikClient, 'missing client in checkAndFixUtxos')
+    // Validate all address responses before mutating the wallet.
+    const currentByAddress = new Map<string, Set<string>>()
+    for (const address of new Set(addresses)) {
+      if (!isCurrent()) {
+        return undefined
+      }
+      const response = await chronikClient.address(address).utxos()
+      currentByAddress.set(address, new Set(parseLiveUtxoIds(response)))
+    }
+    return currentByAddress
   }
 
   async checkAndFixUtxos(utxos: Utxo[], unfreeze = false): Promise<boolean[]> {
-    const utxoIds = utxos.map(calcUtxoId)
-    console.log(`Checking UTXOs ${utxoIds}`)
-    const chronikClient = this.chronikClient
-    assert(chronikClient, 'missing client in checkAndFixUtxos')
-    // validateUtxos was removed from modern Chronik. Revalidate each stored
-    // outpoint against the current UTXO set for its eCash address instead.
-    // A failed Chronik request throws before anything is deleted, so a network
-    // outage cannot make Finney discard wallet state.
-    const currentByAddress = new Map<string, Set<string>>()
-    for (const address of [...new Set(utxos.map(utxo => utxo.address))]) {
-      const response = await chronikClient.address(address).utxos()
-      currentByAddress.set(
-        address,
-        new Set(
-          response.utxos.map(
-            utxo => `${utxo.outpoint.txid}_${utxo.outpoint.outIdx}`,
-          ),
-        ),
-      )
-    }
-
-    return utxos.map((utxo, idx) => {
-      const utxoId = utxoIds[idx]
-      const isUnspent = currentByAddress.get(utxo.address)?.has(utxoId) === true
-      if (isUnspent) {
-        console.log('UTXO is valid', utxoId)
-        if (unfreeze) {
-          this.unfreezeUtxo(utxoId)
-        }
-        return true
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
+    const assertCurrent = () => {
+      if (!isCurrent()) {
+        throw new ObsoleteUtxoValidationError()
       }
-
-      console.log('UTXO no longer unspent, deleting local UTXO', utxoId)
-      this.storage.deleteById(utxoId)
-      return false
+    }
+    const candidates = utxos.map(({ txId, outputIndex, address }) => {
+      const id = calcUtxoId({ txId, outputIndex })
+      const cached = storage.getById(id)
+      return {
+        id,
+        address,
+        txId,
+        outputIndex,
+        cached:
+          cached &&
+          cached.address === address &&
+          cached.txId === txId &&
+          cached.outputIndex === outputIndex
+            ? cached
+            : undefined,
+      }
     })
+    console.log(`Checking UTXOs ${candidates.map(({ id }) => id)}`)
+    const currentByAddress = await this.readLiveOutpointIds(
+      candidates.map(({ address }) => address),
+      chronikClient,
+      isCurrent,
+    )
+    if (!currentByAddress) {
+      throw new ObsoleteUtxoValidationError()
+    }
+    assertCurrent()
+
+    const results = candidates.map(
+      ({ id, address, txId, outputIndex, cached }) => {
+        const isUnspent = currentByAddress.get(address)?.has(id) === true
+        if (isUnspent) {
+          console.log('UTXO is valid', id)
+          if (!unfreeze) {
+            return true
+          }
+        }
+        assertCurrent()
+        if (
+          !cached ||
+          storage.getById(id) !== cached ||
+          cached.address !== address ||
+          cached.txId !== txId ||
+          cached.outputIndex !== outputIndex
+        ) {
+          return isUnspent
+        }
+        if (!isUnspent) {
+          console.log('UTXO no longer unspent, deleting local UTXO', id)
+        }
+        assertCurrent()
+        if (isUnspent) {
+          this.unfreezeUtxo(id)
+        } else {
+          storage.deleteById(id)
+        }
+        return isUnspent
+      },
+    )
+    assertCurrent()
+    return results
   }
 
   async fixUtxos(utxos: Utxo[]) {
@@ -409,29 +746,76 @@ export class Wallet {
     // are possibly just out of sync with the mempool.
     const utxoIds = utxos.map(calcUtxoId)
     try {
+      const { storage, isCurrent } = this.captureOutpointLookup()
       // Unfreeze UTXO if confirmed to be unspent else delete
       // WARNING: This is not thread-safe, do not call when others hold the UTXO
       const storageUtxos = utxoIds.flatMap(utxoId => {
-        const utxo = this.storage.getById(utxoId)
+        const utxo = storage.getById(utxoId)
         if (utxo === undefined) {
           console.log(`Missing UTXO for ${utxoId}`)
           return []
         }
         return [utxo]
       })
-      const utxosAreUnspent = await this.checkAndFixUtxos(storageUtxos)
-      utxosAreUnspent.forEach((isUnspent, idx) => {
-        if (isUnspent) {
-          this.unfreezeUtxo(utxoIds[idx])
+      const outpoints = storageUtxos.map(({ txId, outputIndex, address }) => ({
+        txId,
+        outputIndex,
+        address,
+      }))
+      const originalRows = new Map(
+        outpoints.map((outpoint, idx) => [
+          calcUtxoId(outpoint),
+          { utxo: storageUtxos[idx], address: outpoint.address },
+        ] as const),
+      )
+      if (!isCurrent()) {
+        return
+      }
+      let utxosAreUnspent: boolean[]
+      try {
+        utxosAreUnspent = await this.checkAndFixUtxos(storageUtxos)
+      } catch (err) {
+        if (err instanceof ObsoleteUtxoValidationError) {
+          return
         }
-      })
+        throw err
+      }
+      if (!isCurrent()) {
+        return
+      }
+      const unspentIds = selectUnspentUtxoIds(outpoints, utxosAreUnspent)
+      for (const utxoId of unspentIds) {
+        if (!isCurrent()) {
+          return
+        }
+        const original = originalRows.get(utxoId)
+        if (
+          !original ||
+          storage.getById(utxoId) !== original.utxo ||
+          original.utxo.address !== original.address ||
+          calcUtxoId(original.utxo) !== utxoId
+        ) {
+          continue
+        }
+        if (!isCurrent()) {
+          return
+        }
+        this.unfreezeUtxo(utxoId)
+      }
     } catch (err) {
       console.error('error fixing UTXOs', err, utxoIds)
       throw err
     }
   }
 
-  async addressUpdated(msg: WsMsgClient) {
+  addressUpdated(msg: WsMsgClient) {
+    return this.addressUpdatedForListener(msg)
+  }
+
+  private async addressUpdatedForListener(
+    msg: WsMsgClient,
+    isCurrentListener?: () => boolean,
+  ) {
     switch (msg.type) {
       case 'Tx':
         switch (msg.msgType) {
@@ -439,13 +823,17 @@ export class Wallet {
           case 'TX_CONFIRMED':
           case 'TX_FINALIZED':
             console.log('Subscription hit', msg)
-            await this.updateUTXOsFromTxid(msg.txid)
+            if (isCurrentListener) {
+              await this.updateUTXOsFromTxidForOwner(msg.txid, isCurrentListener)
+            } else {
+              await this.updateUTXOsFromTxid(msg.txid)
+            }
             return
           case 'TX_REMOVED_FROM_MEMPOOL':
           case 'TX_INVALIDATED':
             // Refresh all watched scripts because the tx may no longer be a
             // valid source of wallet UTXOs.
-            await this.updateHDUTXOs()
+            await this.updateHDUTXOs(isCurrentListener)
             return
           default:
             return
@@ -467,24 +855,31 @@ export class Wallet {
     pubkey: PublicKey
     allowUnstoredUtxos?: boolean
   }) {
+    const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
     let transaction = new Transaction()
 
     const signingKeys = []
     let satoshis = 0
 
     const stagedUtxos = []
+    const cleanupRows = new Map<string, Utxo | undefined>()
     for (const passedInUtxo of utxos) {
-      const storedOutpoint: BuildableUtxo | undefined = this.storage.getById(
-        calcUtxoId(passedInUtxo),
-      )
+      const id = calcUtxoId(passedInUtxo)
+      const storedOutpoint = storage.getById(id)
       const outpoint: BuildableUtxo | undefined = storedOutpoint
-        ? storedOutpoint
+        ? { ...storedOutpoint }
         : allowUnstoredUtxos
         ? ({ ...passedInUtxo } as BuildableUtxo)
         : undefined
       if (!outpoint) {
         continue
       }
+      assert(calcUtxoId(outpoint) === id, 'Wallet outpoint does not match its ID')
+      assert(
+        !cleanupRows.has(id) || cleanupRows.get(id) === storedOutpoint,
+        'Wallet outpoint changed during forwarding preparation',
+      )
+      cleanupRows.set(id, storedOutpoint)
       stagedUtxos.push(outpoint)
       outpoint.script = Script.buildPublicKeyHashOut(outpoint.address).toHex()
       signingKeys.push(outpoint.privKey)
@@ -497,6 +892,12 @@ export class Wallet {
     if (stagedUtxos.length === 0) {
       return { transaction: null, usedIDs: [] }
     }
+
+    const deleteByIdWithReceipt = storage.deleteByIdWithReceipt
+    assert(
+      typeof deleteByIdWithReceipt === 'function',
+      'Wallet store does not support forwarding cleanup receipts',
+    )
 
     const standardUtxoSize = 35 // 1 extra byte because we don't want to underrun
     const txnSize = this._estimateSize(transaction) + standardUtxoSize
@@ -511,20 +912,67 @@ export class Wallet {
     // Sign transaction
     transaction = transaction.sign(signingKeys)
 
-    console.log('Broadcasting forwarding txn', transaction)
     const txHex = transaction.toString()
+    const txid = transaction.txid
+    assert(
+      typeof txid === 'string' && txid.length === 64 && /^[0-9a-f]{64}$/.test(txid),
+      'Invalid signed forwarding transaction ID',
+    )
+    assert(chronikClient, 'missing client in forwardUTXOsToPubkey')
+    assert(isCurrent(), 'Wallet context changed before forwarding submission')
+    const assertSelectedRow = (id: string, expected: Utxo | undefined) => {
+      assert(isCurrent())
+      const current = storage.getById(id)
+      assert(
+        current === expected && (!current || calcUtxoId(current) === id),
+        'Wallet outpoint changed during forwarding',
+      )
+      assert(isCurrent())
+    }
+    for (const [id, expected] of cleanupRows) {
+      assertSelectedRow(id, expected)
+    }
+
     try {
-      const chronikClient = this.chronikClient
-      assert(chronikClient, 'missing client in forwardUTXOsToPubkey')
-      const broadcastResult = await chronikClient.broadcastTx(txHex)
-      console.log('Successfully broadcast tx', broadcastResult.txid)
-      // TODO: we shouldn't be dealing with this here. Leaky abstraction
-      stagedUtxos.map(utxo => this.storage.deleteById(calcUtxoId(utxo)))
-    } catch (err) {
-      console.error(err)
-      // Fix UTXOs if tx broadcast fails
-      await this.fixUtxos(stagedUtxos)
-      throw new Error('Error broadcasting forwarding transaction')
+      const receipt: unknown = await chronikClient.broadcastTx(txHex)
+      assert(
+        receipt !== null &&
+          typeof receipt === 'object' &&
+          !Array.isArray(receipt) &&
+          Object.getOwnPropertyDescriptor(receipt, 'txid')?.value === txid,
+        'Unmatched forwarding receipt',
+      )
+    } catch {
+      throw new ForwardingSubmissionUnknownError(txid)
+    }
+
+    const cleanupReceipts: Promise<boolean>[] = []
+    let admissionFailed = false
+    try {
+      for (const [id, expected] of cleanupRows) {
+        assertSelectedRow(id, expected)
+      }
+      for (const [id, expected] of cleanupRows) {
+        assertSelectedRow(id, expected)
+        const admission = deleteByIdWithReceipt.call(storage, id)
+        const settlement = admission?.settlement
+        assert(settlement && typeof settlement.then === 'function')
+        cleanupReceipts.push(
+          Promise.resolve(settlement).then(
+            () => true,
+            () => false,
+          ),
+        )
+        assert(admission.projectionFailed === false)
+      }
+      assert(isCurrent())
+    } catch {
+      admissionFailed = true
+    }
+
+    const settled = await Promise.all(cleanupReceipts)
+    if (admissionFailed || settled.includes(false) || !isCurrent()) {
+      throw new ForwardingCleanupPendingError(txid)
     }
     return { transaction, usedUtxos: stagedUtxos }
   }
@@ -685,7 +1133,6 @@ export class Wallet {
       (transaction.inputAmount - transaction.outputAmount) /
         this._estimateSize(transaction),
     )
-    console.log(transaction)
     // Return output location
     return newIndex
   }
@@ -933,8 +1380,6 @@ export class Wallet {
         break
       }
       usedUtxos.push(utxo)
-      console.log(utxo)
-
       const address = utxo.address
       utxo.script = Script.buildPublicKeyHashOut(address).toHex()
       // Grab private key
@@ -973,7 +1418,6 @@ export class Wallet {
       (transaction.inputAmount - transaction.outputAmount) /
         transaction._estimateSize(),
     )
-    console.log(transaction)
     return { transaction, usedUtxos }
   }
 
@@ -1014,6 +1458,13 @@ export class Wallet {
   }
 
   putUtxo(utxo: Utxo) {
+    return this.putUtxoForOwner(utxo)
+  }
+
+  private putUtxoForOwner(utxo: Utxo, owner?: WalletMutationOwner) {
+    if (owner && !owner.isCurrent()) {
+      return
+    }
     assert(utxo.type !== undefined, 'putUtxo utxo wrong format')
     assert(utxo.privKey !== undefined, 'putUtxo utxo wrong format')
     assert(utxo.address !== undefined, 'putUtxo utxo wrong format')
@@ -1022,16 +1473,37 @@ export class Wallet {
     assert(utxo.outputIndex !== undefined, 'putUtxo utxo wrong format')
     // TODO: Nobody should be calling this outside of the wallet
     console.log(`adding utxo ${calcUtxoId(utxo)}`)
-    return this.storage.put(utxo)
+    if (owner && !owner.admitMutation()) {
+      return
+    }
+    return (owner?.storage ?? this.storage).put(utxo)
   }
 
   deleteUtxo(id: string) {
+    this.deleteUtxoForOwner(id)
+  }
+
+  private deleteUtxoForOwner(id: string, owner?: WalletMutationOwner) {
+    if (owner && !owner.isCurrent()) {
+      return
+    }
     console.log(`deleting utxo ${id}`)
-    if (!this.storage.getById(id)) {
+    if (owner && !owner.isCurrent()) {
+      return
+    }
+    const existing = (owner?.storage ?? this.storage).getById(id)
+    if (owner && !owner.isCurrent()) {
+      return
+    }
+    if (!existing) {
       console.log(`id not found in UTXO storage ${id}`)
     }
     // TODO: Nobody should be calling this outside of the wallet
-    this.storage.deleteById(id)
+    if (owner && !owner.admitMutation()) {
+      return
+    }
+    const storage = owner?.storage ?? this.storage
+    storage.deleteById(id)
   }
 
   // Warning, this should only be used during initial setup to ensure the
@@ -1039,6 +1511,7 @@ export class Wallet {
   // This needs to happen when the seed has potentially changed after
   // the UTXOs have been refreshed.
   clearUtxos() {
+    this.restorationBinding = Symbol()
     this.storage.clear()
   }
 }

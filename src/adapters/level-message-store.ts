@@ -7,10 +7,12 @@ async function createStore(): Promise<LevelMessageStore> {
   //   return (window as any).messageStore
   // }
   const store = new LevelMessageStore('MessageStore')
-  store.Open()
+  await store.Open()
 
   // Path doesn't matter. We're using indexdb
   return store
 }
 
 export const store = createStore()
+// Observe early failures. Consumers receive the original promise.
+void store.catch(() => undefined)

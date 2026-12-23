@@ -1,69 +1,48 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { MessageStore, MessageResult, MessageReturnResult } from './storage'
+import { isRelayServerTime, MessageStore } from './storage'
+import { MessageIterator } from './message-iterator'
+import { closeDatabases } from './close-databases'
 import { MessageWrapper } from 'src/cashweb/types/messages'
-import level, { LevelDB } from 'level'
+import level, { LevelDB, LevelDBBatchOperation } from 'level'
 import { join } from 'path'
+
+function openProviderDatabase(location: string): Promise<LevelDB> {
+  // The locked factory supports a callback beyond the local one-argument declaration.
+  const open = level as (
+    path: string,
+    callback: (error: Error | null, database: LevelDB) => void,
+  ) => LevelDB
+  return new Promise<LevelDB>((resolve, reject) => {
+    open(location, (error, database) => {
+      if (error) {
+        reject(error)
+      } else {
+        resolve(database)
+      }
+    })
+  })
+}
 
 const metadataKeys = {
   schemaVersion: 'schemaVersion',
   lastServerTime: 'lastServerTime',
 }
 
-class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
-  iterator: any
-  db: LevelDB
-
-  constructor(db: LevelDB) {
-    this.db = db
-  }
-
-  async next(): Promise<IteratorResult<MessageWrapper>> {
-    const value = await new Promise<void | MessageWrapper>(
-      (resolve, reject) => {
-        this.iterator.next((error: Error, key: string, value: string) => {
-          if (error) {
-            reject(error)
-          }
-          if (!key) {
-            this.iterator.end((error: Error) => {
-              if (error) {
-                reject(error)
-              }
-              resolve()
-            })
-            resolve()
-            return
-          }
-          const parsedValue: MessageWrapper = JSON.parse(value)
-          resolve(parsedValue)
-        })
-      },
-    )
-    if (!value) {
-      return new MessageReturnResult()
-    }
-    return new MessageResult(value)
-  }
-
-  async return(): Promise<IteratorResult<MessageWrapper>> {
-    return new Promise((resolve, reject) => {
-      this.iterator.end((error: Error) => {
-        this.db.close()
-        if (error) {
-          reject(error)
-        }
-        resolve({ done: true, value: undefined })
-      })
-    })
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<MessageWrapper> {
-    this.iterator = this.db.iterator({})
-    return this
-  }
-}
-
 const currentSchemaVersion = 1
+
+// JSON.parse can round a fractional value to an integer or underflow to zero.
+function isExactJsonInteger(value: string): boolean {
+  const [coefficient, exponent = '0'] = String(value)
+    .trim()
+    .toLowerCase()
+    .split('e')
+  const [whole, fraction = ''] = coefficient.split('.')
+  const decimalPlaces = fraction.length - Number(exponent)
+  return (
+    decimalPlaces <= 0 ||
+    !/[1-9]/.test((whole + fraction).slice(-decimalPlaces))
+  )
+}
 
 export class LevelMessageStore implements MessageStore {
   private messageDbLocation: string
@@ -71,6 +50,10 @@ export class LevelMessageStore implements MessageStore {
   private schemaVersion?: number
   private openedDb?: LevelDB
   private openedMetadataDb?: LevelDB
+  private pendingWrites: Promise<void> = Promise.resolve()
+  private opening?: Promise<void>
+  private closing = false
+  private closePromise?: Promise<void>
 
   constructor(location: string) {
     this.messageDbLocation = join(location, 'messages')
@@ -78,90 +61,219 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async Open() {
-    this.openedDb = level(this.messageDbLocation)
-    this.openedMetadataDb = level(this.metadataDbLocation)
+    this.assertNotClosing()
+    if (this.opening || this.openedDb || this.openedMetadataDb) {
+      throw new Error('Relay databases already opened')
+    }
+    // Register initialization before entering either provider.
+    const opening = Promise.resolve().then(() => this.initializeDatabases())
+    this.opening = opening
+    try {
+      await opening
+      this.assertNotClosing()
+    } catch (error) {
+      try {
+        await this.Close()
+      } catch (cleanupError) {
+        const failure: Error & { cause?: unknown; cleanupError?: unknown } =
+          new Error('Unable to open relay databases')
+        failure.cause = error
+        failure.cleanupError = cleanupError
+        throw failure
+      }
+      throw error
+    } finally {
+      this.opening = undefined
+    }
+  }
+
+  private assertNotClosing(): void {
+    if (this.closing) {
+      throw new Error('Relay message store is closing or closed')
+    }
+  }
+
+  private async initializeDatabases(): Promise<void> {
+    this.assertNotClosing()
+    this.openedDb = await openProviderDatabase(this.messageDbLocation)
+    this.assertNotClosing()
+    this.openedMetadataDb = await openProviderDatabase(this.metadataDbLocation)
+    this.assertNotClosing()
 
     const dbSchemaVersion = await this.getSchemaVersion()
-    if (!dbSchemaVersion) {
+    this.assertNotClosing()
+    if (dbSchemaVersion === 0) {
       await this.setSchemaVersion(currentSchemaVersion)
     } else if (dbSchemaVersion < currentSchemaVersion) {
       console.warn('Outdated DB, may need migration')
     } else if (dbSchemaVersion > currentSchemaVersion) {
       console.warn('Newer DB found. Client downgraded?')
     }
+    this.assertNotClosing()
   }
 
   async Close() {
-    this.db.close()
+    if (!this.closePromise) {
+      this.closing = true
+      if (this.opening) {
+        // Drain initialization, excluding the public Open's cleanup wait.
+        const initialized = this.opening.then(
+          () => undefined,
+          () => undefined,
+        )
+        this.pendingWrites = this.pendingWrites.then(() => initialized)
+      }
+      this.closePromise = this.pendingWrites.then(() =>
+        closeDatabases(this.openedDb, this.openedMetadataDb),
+      )
+    }
+    await this.closePromise
+  }
+
+  private queueWrite<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.closing) {
+      return Promise.reject(new Error('Relay message store is closing or closed'))
+    }
+    const pending = this.pendingWrites.then(() => {
+      const opening = this.opening
+      return opening ? opening.then(operation) : operation()
+    })
+    this.pendingWrites = pending.then(
+      () => undefined,
+      () => undefined,
+    )
+    return pending
+  }
+
+  private assertReadAdmission(): void {
+    this.assertNotClosing()
+    if (this.opening || !this.openedDb || !this.openedMetadataDb) {
+      throw new Error('No db opened')
+    }
   }
 
   get db() {
+    this.assertReadAdmission()
+    return this.ownedDb
+  }
+
+  get metadataDb() {
+    this.assertReadAdmission()
+    return this.ownedMetadataDb
+  }
+
+  // Initialization and admitted writes keep internal handle access while draining.
+  private get ownedDb(): LevelDB {
     if (!this.openedDb) {
       throw new Error('No db opened')
     }
     return this.openedDb
   }
 
-  get metadataDb() {
+  private get ownedMetadataDb(): LevelDB {
     if (!this.openedMetadataDb) {
       throw new Error('No db opened')
     }
     return this.openedMetadataDb
   }
 
-  private getMetadataDatabase() {
-    return level(this.messageDbLocation)
-  }
-
   async getMessage(payloadDigest: string): Promise<MessageWrapper | undefined> {
+    let value: string
     try {
-      const value = await this.db.get(payloadDigest)
-      return JSON.parse(value)
+      value = await this.db.get(payloadDigest)
     } catch (err: any) {
-      if (err.type === 'NotFoundError') {
+      if (err?.type === 'NotFoundError') {
         return
       }
       throw err
     }
+
+    let message
+    try {
+      message = JSON.parse(value)
+    } catch {
+      // Decoder errors may include the stored value.
+      throw new Error('Invalid stored message')
+    }
+    if (
+      message === null ||
+      typeof message !== 'object' ||
+      Array.isArray(message) ||
+      (Object.prototype.hasOwnProperty.call(message, 'index') &&
+        (typeof message.index !== 'string' || message.index !== payloadDigest))
+    ) {
+      throw new Error('Invalid stored message')
+    }
+    return message
   }
 
   async deleteMessage(payloadDigest: string): Promise<void> {
-    await this.db.del(payloadDigest)
+    return this.queueWrite(() => this.ownedDb.del(payloadDigest))
   }
 
   async saveMessage(messageWrapper: MessageWrapper): Promise<void> {
     const index = messageWrapper.index
-    await this.mostRecentMessageTime(messageWrapper.message.serverTime)
-    await this.db.put(index, JSON.stringify(messageWrapper))
+    const serverTime = messageWrapper.message.serverTime
+    const outbound = messageWrapper.outbound || messageWrapper.message.outbound
+    if (!outbound && !isRelayServerTime(serverTime)) {
+      throw new Error('Invalid relay message server time')
+    }
+    const value = JSON.stringify(messageWrapper)
+    return this.queueWrite(async () => {
+      const operations: LevelDBBatchOperation[] = [
+        { type: 'put', key: index, value },
+      ]
+      if (!outbound) {
+        const lastServerTime = await this.readLastServerTime()
+        if (serverTime > lastServerTime) {
+          operations.push({
+            type: 'put',
+            key: metadataKeys.lastServerTime,
+            value: JSON.stringify(serverTime),
+          })
+        }
+      }
+      await this.ownedDb.batch(operations)
+    })
   }
 
   async mostRecentMessageTime(newLastServerTime?: number): Promise<number> {
-    const jsonNewLastServerTime = JSON.stringify(newLastServerTime || 0)
+    if (newLastServerTime !== undefined && !isRelayServerTime(newLastServerTime)) {
+      throw new Error('Invalid relay cursor time')
+    }
+    return this.queueWrite(async () => {
+      const lastServerTime = await this.readLastServerTime()
+      if (newLastServerTime !== undefined && newLastServerTime > lastServerTime) {
+        await this.ownedDb.put(
+          metadataKeys.lastServerTime,
+          JSON.stringify(newLastServerTime),
+        )
+        return newLastServerTime
+      }
+      return lastServerTime
+    })
+  }
+
+  private async readLastServerTime(): Promise<number> {
+    let value: string
     try {
-      const lastServerTimeString: string = await this.db.get(
-        metadataKeys.lastServerTime,
-      )
-      const lastServerTime = JSON.parse(lastServerTimeString)
-      if (!lastServerTime) {
-        await this.db.put(metadataKeys.lastServerTime, jsonNewLastServerTime)
-      }
-      if (!newLastServerTime) {
-        return JSON.parse(lastServerTime)
-      }
-      if (lastServerTime < newLastServerTime) {
-        await this.db.put(metadataKeys.lastServerTime, jsonNewLastServerTime)
-      }
-      return Math.max(newLastServerTime, lastServerTime)
+      value = await this.ownedDb.get(metadataKeys.lastServerTime)
     } catch (err: any) {
-      if (err.type === 'NotFoundError') {
-        if (newLastServerTime) {
-          await this.db.put(metadataKeys.lastServerTime, jsonNewLastServerTime)
-          return newLastServerTime
-        }
+      if (err?.type === 'NotFoundError') {
         return 0
       }
       throw err
     }
+
+    try {
+      const cursor: unknown = JSON.parse(value)
+      if (isRelayServerTime(cursor) && isExactJsonInteger(value)) {
+        return cursor
+      }
+    } catch {
+      // Decoder errors may include the stored value.
+    }
+    throw new Error('Invalid stored relay cursor')
   }
 
   private async getSchemaVersion(): Promise<number> {
@@ -169,21 +281,36 @@ export class LevelMessageStore implements MessageStore {
       return this.schemaVersion
     }
 
+    let value: string
     try {
-      const value: string = await this.metadataDb.get(
-        metadataKeys.schemaVersion,
-      )
-      return JSON.parse(value)
+      value = await this.ownedMetadataDb.get(metadataKeys.schemaVersion)
     } catch (err: any) {
-      if (err.type === 'NotFoundError') {
+      if (err?.type === 'NotFoundError') {
         return 0
       }
       throw err
     }
+
+    let version: unknown
+    try {
+      version = JSON.parse(value)
+    } catch {
+      // Decoder errors may include the stored value.
+      throw new SyntaxError('Invalid stored relay schema version')
+    }
+    if (
+      typeof version !== 'number' ||
+      !Number.isSafeInteger(version) ||
+      version < 0 ||
+      !isExactJsonInteger(value)
+    ) {
+      throw new Error('Invalid stored relay schema version')
+    }
+    return version
   }
 
   private async setSchemaVersion(schemaVersion: number): Promise<void> {
-    await this.metadataDb.put(
+    await this.ownedMetadataDb.put(
       metadataKeys.schemaVersion,
       JSON.stringify(schemaVersion),
     )
@@ -192,14 +319,28 @@ export class LevelMessageStore implements MessageStore {
   }
 
   async getIterator(): Promise<AsyncIterableIterator<MessageWrapper>> {
-    return new MessageIterator(this.db)
+    return new MessageIterator(this.db, metadataKeys.lastServerTime, () =>
+      this.assertNotClosing(),
+    )
+  }
+
+  async getKeyBoundIterator(): Promise<AsyncIterableIterator<MessageWrapper>> {
+    return new MessageIterator(
+      this.db,
+      metadataKeys.lastServerTime,
+      () => this.assertNotClosing(),
+      true,
+    )
   }
 
   /**
    * This will delete everything in the store! Don't call it by accident!
    */
   async clear() {
-    await this.db.clear()
-    await this.metadataDb.clear()
+    return this.queueWrite(async () => {
+      await this.ownedDb.clear()
+      await this.ownedMetadataDb.clear()
+      this.schemaVersion = undefined
+    })
   }
 }

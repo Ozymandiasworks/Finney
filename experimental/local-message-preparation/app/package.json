@@ -1,0 +1,10 @@
+{
+  "name": "finney-local-message-preparation",
+  "version": "0.1.0-local",
+  "description": "Offline local message preparation lab prototype",
+  "private": true,
+  "main": "experimental/local-message-preparation/app/main.js",
+  "dependencies": {
+    "@signalapp/libsignal-client": "0.102.1"
+  }
+}

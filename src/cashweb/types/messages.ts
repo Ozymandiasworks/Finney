@@ -45,7 +45,14 @@ export interface Message {
   senderAddress: string
 }
 
+export interface ReceivedStampPosition {
+  outpointId: string
+  transactionOrdinal: number
+  voutOrdinal: number
+}
+
 export interface MessageWrapper {
+  receivedStampPositions?: ReceivedStampPosition[]
   message: Message
   index: string
   outbound: boolean

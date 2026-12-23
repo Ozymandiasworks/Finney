@@ -1,0 +1,78 @@
+{
+  "compilerOptions": {
+    "target": "es2017",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "lib": [
+      "es2019",
+      "DOM"
+    ],
+    "strict": true,
+    "skipLibCheck": false,
+    "noEmitOnError": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "baseUrl": ".",
+    "paths": {
+      "src/*": [
+        "src/*"
+      ]
+    },
+    "rootDir": ".",
+    "outDir": "dist-backend",
+    "types": [
+      "node"
+    ],
+    "typeRoots": [
+      "node_modules/@types"
+    ],
+    "sourceMap": true,
+    "incremental": false,
+    "newLine": "lf",
+    "allowJs": true,
+    "checkJs": false
+  },
+  "files": [
+    "src/adapters/level-message-store.ts",
+    "src/cashweb/wallet/storage/level-storage.ts",
+    "src/cashweb/wallet/storage/storage.ts",
+    "src/cashweb/wallet/storage/outpoint-iterator.ts",
+    "src/cashweb/wallet/helpers.ts",
+    "src/cashweb/types/utxo.ts",
+    "src/cashweb/types/messages.ts",
+    "src/cashweb/relay/storage/level-storage.ts",
+    "src/cashweb/relay/storage/storage.ts",
+    "src/cashweb/relay/storage/message-iterator.ts",
+    "src/cashweb/relay/storage/close-databases.ts",
+    "src/types/level/level.d.ts",
+    "src/types/level/leveldb.d.ts",
+    "src/types/bitcore-lib-xec/bitcore-lib-xec.d.ts",
+    "src/cashweb/relay/pAll.ts",
+    "src/cashweb/wallet/index.ts",
+    "src/cashweb/relay/index.ts",
+    "src/cashweb/relay/relay_pb.d.ts",
+    "src/cashweb/relay/relay_pb.js",
+    "src/cashweb/relay/p2pkh_pb.d.ts",
+    "src/cashweb/relay/p2pkh_pb.js",
+    "src/cashweb/signed_payload/payload_pb.d.ts",
+    "src/cashweb/signed_payload/payload_pb.js",
+    "src/cashweb/pop.ts",
+    "src/cashweb/relay/constructors.ts",
+    "src/cashweb/relay/images.ts",
+    "src/cashweb/relay/crypto.ts",
+    "src/cashweb/relay/extension.ts",
+    "src/cashweb/bip70/paymentrequest_pb.d.ts",
+    "src/cashweb/bip70/paymentrequest_pb.js",
+    "src/utils/constants.ts",
+    "src/cashweb/types/user-interface.ts",
+    "src/cashweb/relay/encode-entry.ts",
+    "src/cashweb/relay/decode-entry.ts",
+    "src/cashweb/relay/profile-validation.ts",
+    "src/cashweb/relay/stealth_pb.d.ts",
+    "src/cashweb/relay/stealth_pb.js",
+    "src/cashweb/relay/filters_pb.d.ts",
+    "src/cashweb/relay/filters_pb.js",
+    "src/cashweb/registry/metadata_pb.d.ts",
+    "src/cashweb/registry/metadata_pb.js"
+  ]
+}

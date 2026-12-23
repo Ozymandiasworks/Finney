@@ -1,4 +1,8 @@
 import { MessageWrapper } from '../../types/messages'
+export function isRelayServerTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
 export class MessageResult implements IteratorYieldResult<MessageWrapper> {
   done: false
   value: MessageWrapper
@@ -23,8 +27,8 @@ export class MessageReturnResult
 
 export interface MessageStore {
   getMessage(payloadDigest: string): Promise<MessageWrapper | undefined>
-  saveMessage(message: MessageWrapper): void
-  deleteMessage(payloadDigest: string): void
+  saveMessage(message: MessageWrapper): Promise<void>
+  deleteMessage(payloadDigest: string): Promise<void>
   mostRecentMessageTime(newLastServerTime?: number): Promise<number>
   getIterator(): Promise<AsyncIterableIterator<MessageWrapper>>
   clear(): Promise<void>

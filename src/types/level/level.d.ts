@@ -1,17 +1,26 @@
 declare module 'level' {
+  export type LevelDBBatchOperation =
+    | { type: 'put'; key: string; value: string }
+    | { type: 'del'; key: string }
+
   export class LevelDBIterator {
-    next(): Promise<string>
+    next(
+      callback: (error: Error | null, key?: string, value?: string) => void,
+    ): void
+    next(): Promise<[string, string] | undefined>
+    end(callback: (error?: Error | null) => void): void
     end(): Promise<void>
   }
 
   export class LevelDB {
     put(key: string, value: string): Promise<void>
+    batch(operations: LevelDBBatchOperation[]): Promise<void>
     get(key: string): Promise<string>
     del(key: string): Promise<void>
 
     close(): Promise<void>
     clear(): Promise<void>
-    iterator(options: Record<string, unknown>): Promise<LevelDBIterator>
+    iterator(options: Record<string, unknown>): LevelDBIterator
   }
 
   function level(localtion: string): LevelDB

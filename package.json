@@ -48,7 +48,7 @@
     "@signalapp/libsignal-client": "0.102.1",
     "@vue/compiler-sfc": "^3.2.23",
     "atob": "^2.1.2",
-    "axios": "^1.20.0",
+    "axios": "^1.21.0",
     "bip39": "^3.0.2",
     "bitcore-lib-xec": "file:./local_modules/bitcore-lib-xec",
     "bluebird": "^3.7.2",

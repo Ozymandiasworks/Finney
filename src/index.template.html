@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html>
   <head>
-    <title><%= productName %></title>
+    <title><%= productName %><%= testnetBuild ? ' Testnet' : '' %></title>
 
     <meta charset="utf-8" />
     <meta name="description" content="<%= productDescription %>" />
@@ -9,7 +9,7 @@
     <% if (ctx.mode.electron) { %>
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:31337 http://127.0.0.1:31338 https://chronik.e.cash wss://chronik.e.cash; frame-ancestors 'none'"
+      content="default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' <%= connectionOrigins %>; frame-ancestors 'none'"
     />
     <% } %>
     <meta name="msapplication-tap-highlight" content="no" />

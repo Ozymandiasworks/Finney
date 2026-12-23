@@ -8,18 +8,39 @@
         <q-card-section>
           <q-input
             class="text-bold text-h6"
-            v-model="address"
+            :model-value="address"
+            @update:model-value="lookupAddress(String($event ?? ''))"
             filled
             dense
             :placeholder="$t('newContactDialog.enterBitcoinCashAddress')"
-            ref="address"
+            ref="addressRef"
+            :aria-busy="loading"
             @keydown.enter.prevent="addContact()"
           />
+          <template v-if="testnet">
+            <q-btn
+              flat
+              no-caps
+              class="q-mt-sm"
+              :label="$t('newContactDialog.openFile')"
+              @click="fileInput?.click()"
+            />
+            <input
+              ref="fileInput"
+              type="file"
+              accept=".json"
+              hidden
+              @change="openContactFile"
+            />
+            <div v-if="fileError" class="text-negative" role="alert">
+              {{ $t('newContactDialog.invalidFile') }}
+            </div>
+          </template>
         </q-card-section>
         <q-slide-transition>
           <q-card-section
             class="q-py-none"
-            v-if="contact === null && address !== ''"
+            v-if="!loading && !fileError && contact === null && address.trim()"
           >
             <q-item>
               <q-item-section avatar>
@@ -49,6 +70,37 @@
             </q-item>
           </q-card-section>
           <q-card-section v-else-if="contact" class="q-py-none">
+            <q-btn
+              v-if="reviewedFile && canAddContact && !pairSaved"
+              flat
+              no-caps
+              :disable="pairBusy"
+              :label="$t('newContactDialog.pairOfflineInbox')"
+              @click="pairInbox('offline')"
+            />
+            <q-btn
+              v-if="reviewedFile && canAddContact && !pairSaved"
+              flat
+              no-caps
+              :disable="pairBusy"
+              :label="$t('newContactDialog.pairAsHost')"
+              @click="pairInbox('host')"
+            />
+            <p v-if="pairSaved" role="status">
+              {{
+                $t(
+                  pairSaved === 'host'
+                    ? 'newContactDialog.hostPairSaved'
+                    : 'newContactDialog.pairSaved',
+                )
+              }}
+            </p>
+            <p v-if="pairError" role="alert">
+              {{ $t('newContactDialog.pairError') }}
+            </p>
+            <div v-if="pairedPreview" class="text-caption">
+              {{ $t('newContactDialog.pairedContact') }}
+            </div>
             <q-item>
               <q-item-section avatar v-if="contact?.profile?.avatar">
                 <q-avatar rounded>
@@ -64,7 +116,7 @@
         <q-card-actions align="right">
           <q-btn label="Cancel" color="negative" @click="cancel" />
           <q-btn
-            :disable="contact === null"
+            :disable="!canAddContact"
             label="Add"
             color="primary"
             @click="addContact()"
@@ -83,14 +135,31 @@ import { ContactState, useContactStore } from 'src/stores/contacts'
 import { RegistryHandler } from '../cashweb/registry'
 import { toAPIAddress } from '../utils/address'
 import { registrys, networkName } from '../utils/constants'
+import { pairedWalletRecord } from '../utils/paired-wallet'
 import { PublicKey } from 'bitcore-lib-xec'
 import { openChat } from 'src/utils/routes'
+import {
+  maxContactFileSize,
+  readContactFile,
+} from '../cashweb/relay/contact-file'
 
 export default defineComponent({
   data() {
     return {
       address: '',
       contact: null as Partial<ContactState> | null,
+      resolvedAddress: null as {
+        canonical: string
+        isCurrent: () => boolean
+      } | null,
+      lookupGeneration: 0,
+      loading: false,
+      fileError: false,
+      pairedPreview: false,
+      reviewedFile: null as { file: File; sha256: string } | null,
+      pairSaved: null as 'offline' | 'host' | null,
+      pairBusy: false,
+      pairError: false,
     }
   },
   setup() {
@@ -98,60 +167,182 @@ export default defineComponent({
 
     return {
       addressRef: ref<QInput | null>(null),
+      fileInput: ref<HTMLInputElement | null>(null),
+      testnet: networkName === 'testnet',
       addContactToStore: contactStore.addContact,
     }
   },
   computed: {
-    loading(): boolean {
-      return this.address !== '' && this.contact === null
+    canAddContact(): boolean {
+      return this.contact !== null && this.resolvedAddress?.isCurrent() === true
     },
   },
-  watch: {
-    address: async function (newAddress) {
-      if (newAddress === '') {
-        this.contact = null
+  beforeUnmount() {
+    this.lookupGeneration += 1
+  },
+  methods: {
+    async pairInbox(role: 'offline' | 'host') {
+      const reviewed = this.reviewedFile
+      const contact = this.resolvedAddress
+      const owner = this.$wallet?.myAddress?.toCashAddress()
+      if (
+        !reviewed ||
+        !contact?.isCurrent() ||
+        !owner ||
+        !window.pairOfflineInbox ||
+        this.pairBusy
+      )
         return
-      }
+      this.pairBusy = true
+      this.pairError = false
       try {
-        // Validate address
-        const address = toAPIAddress(newAddress.trim()) // TODO: Make generic
+        const saved = await window.pairOfflineInbox(
+          reviewed.file,
+          owner,
+          contact.canonical,
+          reviewed.sha256,
+          role,
+        )
+        if (contact.isCurrent() && saved) this.pairSaved = role
+      } catch {
+        if (contact.isCurrent()) this.pairError = true
+      } finally {
+        this.pairBusy = false
+      }
+    },
+    async previewPairedContact() {
+      const owner = this.$wallet?.myAddress?.toCashAddress()
+      if (!owner) return
+      const generation = this.lookupGeneration
+      const current = () =>
+        generation === this.lookupGeneration &&
+        owner === this.$wallet?.myAddress?.toCashAddress() &&
+        !this.address
+      try {
+        const text = await pairedWalletRecord('contact', owner)
+        if (text === null || !current()) return
+        const record = readContactFile(text)
+        if (current()) await this.lookupAddress(record.address, record, true)
+      } catch {
+        if (current()) this.fileError = true
+      }
+    },
+    async openContactFile(event: Event) {
+      const picker = event.target as HTMLInputElement
+      const file = picker.files?.[0]
+      picker.value = ''
+      if (!file || !this.testnet) return
+      const generation = ++this.lookupGeneration
+      const relay = this.$relayClient
+      this.address = ''
+      this.contact = null
+      this.resolvedAddress = null
+      this.fileError = false
+      this.loading = true
+      try {
+        if (file.size > maxContactFileSize)
+          throw Error('Contact file is too large')
+        const bytes = await file.arrayBuffer()
+        const record = readContactFile(new TextDecoder().decode(bytes))
+        const hash =
+          window.pairOfflineInbox &&
+          new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+        if (generation !== this.lookupGeneration || relay !== this.$relayClient)
+          return
+        const reviewed = hash
+          ? {
+              file: markRaw(file),
+              sha256: Array.from(hash, byte =>
+                byte.toString(16).padStart(2, '0'),
+              ).join(''),
+            }
+          : null
+        await this.lookupAddress(record.address, record, false, reviewed)
+      } catch {
+        if (generation === this.lookupGeneration) this.fileError = true
+      } finally {
+        if (generation === this.lookupGeneration) this.loading = false
+      }
+    },
+    async lookupAddress(
+      newAddress: string,
+      file?: ReturnType<typeof readContactFile>,
+      paired = false,
+      reviewed: { file: File; sha256: string } | null = null,
+    ) {
+      this.address = newAddress
+      this.fileError = false
+      this.pairedPreview = false
+      this.reviewedFile = null
+      this.pairSaved = null
+      this.pairError = false
+      const input = newAddress.trim()
+      const generation = ++this.lookupGeneration
+      this.contact = null
+      this.resolvedAddress = null
+      this.loading = Boolean(input)
+      if (!input) return
 
-        // Pull information from registry then relay server
+      const relayClient = this.$relayClient
+      const wallet = this.$wallet
+      const owner = wallet?.myAddress?.toCashAddress()
+      const isCurrent = () =>
+        generation === this.lookupGeneration &&
+        input === this.address.trim() &&
+        wallet === this.$wallet &&
+        owner === this.$wallet?.myAddress?.toCashAddress() &&
+        relayClient === this.$relayClient
+      try {
+        const address = toAPIAddress(input)
         const ksHandler = new RegistryHandler({ registrys, networkName })
-        const relayURL = await ksHandler.getRelayUrl(address)
-        const relayData = await this.$relayClient.getRelayData(address)
-        relayData.notify = true
+        if (file && address !== file.address)
+          throw Error('Unexpected contact address')
+        const relayURL = file
+          ? ksHandler.decodeRelayUrl(address, file.registry)
+          : await ksHandler.getRelayUrl(address)
+        if (!isCurrent()) return
+        const relayData = file
+          ? relayClient.decodeRelayData(address, file.profile)
+          : await relayClient.getRelayData(address)
+        if (!isCurrent()) return
+
         this.contact = {
           ...relayData,
+          lastUpdateTime: Date.now(),
+          notify: true,
+          relayURL: relayURL ?? null,
           profile: {
             ...relayData.profile,
             pubKey: markRaw(PublicKey.fromBuffer(relayData.profile.pubKey)),
           },
         }
-        this.contact.relayURL = relayURL ?? null
+        this.resolvedAddress = { canonical: address, isCurrent }
+        this.reviewedFile = reviewed
+        this.pairedPreview = paired
       } catch {
-        this.contact = null
+        if (isCurrent()) {
+          this.contact = null
+          this.resolvedAddress = null
+          this.fileError = Boolean(file)
+        }
+      } finally {
+        if (generation === this.lookupGeneration) this.loading = false
       }
     },
-  },
-  methods: {
     addContact() {
-      if (!this.contact) {
-        return
-      }
-      const cashAddress = toAPIAddress(this.address) // TODO: Make generic
-      this.addContactToStore({
-        address: cashAddress,
-        contact: this.contact,
-      })
-      openChat(this.$router, this.address)
+      if (!this.canAddContact || !this.contact || !this.resolvedAddress) return
+
+      const { canonical } = this.resolvedAddress
+      this.addContactToStore({ address: canonical, contact: this.contact })
+      openChat(this.$router, canonical)
     },
     cancel() {
       window.history.length > 1 ? this.$router.go(-1) : this.$router.push('/')
     },
   },
   mounted() {
-    this.addressRef?.$el.focus()
+    this.addressRef?.focus()
+    void this.previewPairedContact()
   },
 })
 </script>

@@ -4,17 +4,14 @@ import { Notify } from 'quasar'
 
 function negativeNotify(text: string) {
   Notify.create({
-    message: '<div class="text-center"> ' + text + ' </div>',
-    html: true,
+    message: text,
+    classes: 'text-center',
     color: 'negative',
   })
 }
 
 export function errorNotify(err: { response?: unknown; message: string }) {
-  console.error(err)
-  if (err.response) {
-    console.error(err.response)
-  }
+  console.error('Finney operation failed')
   negativeNotify(err.message)
 }
 
@@ -22,8 +19,8 @@ export function errorNotify(err: { response?: unknown; message: string }) {
 
 export function infoNotify(text: string) {
   Notify.create({
-    message: '<div class="text-center"> ' + text + ' </div>',
-    html: true,
+    message: text,
+    classes: 'text-center',
     color: 'accent',
   })
 }
@@ -53,8 +50,8 @@ export function sentTransactionNotify(txId?: string) {
   const actions = txId ? [action] : []
 
   Notify.create({
-    message: '<div class="text-center"> Sent transaction </div>',
-    html: true,
+    message: 'Sent transaction',
+    classes: 'text-center',
     color: 'accent',
     actions,
   })

@@ -1,25 +1,36 @@
-import assert from 'assert'
-import btoa from 'btoa'
-import { Entry } from '../registry/metadata_pb'
+import type { Entry } from '../registry/metadata_pb'
+import { maxRelayMessageBytes } from '../../utils/constants'
 
-export function arrayBufferToBase64(buffer: Uint8Array) {
-  let binary = ''
-  const bytes = new Uint8Array(buffer)
-  const len = bytes.byteLength
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i])
-  }
-  return btoa(binary)
+export const maxChatImageBytes = maxRelayMessageBytes
+export const maxProfileAvatarBytes = 2 * 1024 * 1024
+
+export function isImageContentType(value: unknown): value is string {
+  return typeof value === 'string' && /^image\/[a-z0-9.+-]+$/i.test(value)
 }
 
-export function entryToImage(entry: Entry) {
-  const rawAvatar = entry.getBody()
-  const value = entry.getHeadersList()[0].getValue()
-  assert(
-    typeof rawAvatar !== 'string',
-    'rawAvatar should not have been a string',
+export function arrayBufferToBase64(buffer: Uint8Array) {
+  return Buffer.from(
+    buffer.buffer,
+    buffer.byteOffset,
+    buffer.byteLength,
+  ).toString('base64')
+}
+
+export function entryToImage(entry: Entry, maxBytes = maxChatImageBytes) {
+  const bytes = entry.getBody()
+  const contentType = entry.getHeadersList()[0]?.getValue()
+  if (
+    !isImageContentType(contentType) ||
+    typeof bytes === 'string' ||
+    bytes.byteLength === 0 ||
+    bytes.byteLength > maxBytes
+  ) {
+    return null
+  }
+  return (
+    'data:' +
+    contentType.toLowerCase() +
+    ';base64,' +
+    arrayBufferToBase64(bytes)
   )
-  const avatarDataURL =
-    'data:' + value + ';base64,' + arrayBufferToBase64(rawAvatar)
-  return avatarDataURL
 }

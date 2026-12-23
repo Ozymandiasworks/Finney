@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="finney-terminal-surface">
     <q-drawer v-model="contactDrawerOpen" side="right" :breakpoint="800">
       <right-drawer
         v-if="address"
@@ -19,17 +19,18 @@
       <send-lotus-dialog :address="address" :contact="contactProfile" />
     </q-dialog>
 
-    <q-header>
+    <q-header class="conversation-header">
       <q-toolbar class="q-pl-sm">
         <q-btn
           class="q-px-sm"
           flat
           dense
           @click="() => $emit('toggleMyDrawerOpen')"
+          :aria-label="$t('chatMessage.openNavigation')"
           icon="menu"
         />
         <q-avatar rounded>
-          <img :src="contactProfile.avatar" />
+          <img :src="contactProfile.avatar" alt="" />
         </q-avatar>
         <q-toolbar-title class="h6">{{ contactProfile.name }}</q-toolbar-title>
         <q-space />
@@ -38,6 +39,7 @@
           flat
           dense
           @click="contactDrawerOpen = !contactDrawerOpen"
+          :aria-label="$t('chatMessage.contactDetails')"
           icon="manage_accounts"
         />
       </q-toolbar>
@@ -87,24 +89,53 @@ export default defineComponent({
     from: RouteLocationNormalized,
     next: () => void,
   ) {
-    this.address = to.params.address as string
+    const address = to.params.address as string
+    if (address !== this.address) {
+      this.closeSendDialogs()
+      this.address = address
+    }
     next()
   },
   methods: {
+    closeSendDialogs() {
+      this.sendFileOpen = false
+      this.sendMoneyOpen = false
+      this.image = null
+    },
     toSendFileDialog(args: unknown) {
       this.image = args
       this.sendFileOpen = true
     },
   },
   computed: {
+    sendDialogOwner() {
+      return {
+        relay: this.$relayClient,
+        wallet: this.$wallet,
+        binding: this.$wallet.stampRestorationBinding,
+      }
+    },
     contactProfile() {
       return this.getContact(this.address)?.profile
+    },
+  },
+  watch: {
+    sendDialogOwner: {
+      handler() {
+        this.closeSendDialogs()
+      },
+      flush: 'sync',
     },
   },
 })
 </script>
 
 <style lang="scss" scoped>
+.conversation-header {
+  background: var(--surface);
+  color: var(--green);
+  border-bottom: 1px solid var(--line);
+}
 .reply {
   padding: 5px 0;
   color: var(--q-color-text);

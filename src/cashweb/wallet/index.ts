@@ -14,6 +14,7 @@ import {
 import { UtxoStore } from './storage/storage'
 
 import { Utxo } from '../types/utxo'
+import { maxSnapshotBytes, reviewFunding } from '../../utils/testnet-funding'
 import { ChronikClient, WsEndpoint, WsMsgClient } from 'chronik-client'
 
 const standardUtxoSize = 34
@@ -75,10 +76,14 @@ class ForwardingSubmissionUnknownError extends Error {
 
 class ForwardingCleanupPendingError extends Error {
   constructor(readonly acceptedTxid: string) {
-    super('Forwarding transaction accepted. Local cleanup needs reconciliation.')
+    super(
+      'Forwarding transaction accepted. Local cleanup needs reconciliation.',
+    )
     this.name = 'ForwardingCleanupPendingError'
   }
 }
+
+export class InsufficientFundsError extends RangeError {}
 
 export class Wallet {
   storage: UtxoStore
@@ -87,6 +92,9 @@ export class Wallet {
   numChangeAddresses: number
   chronikClient: ChronikClient | undefined
   private restorationBinding = Symbol()
+  private plannedTransactionInputs?: Set<string>
+  private offlineFeeInputs?: Utxo[]
+  private protectedPaidSendInputs?: ReadonlySet<string> | null
   chronikWs: WsEndpoint | undefined
   _xPrivKey: HDPrivateKey | undefined
   _identityPrivKey: PrivateKey | undefined
@@ -144,6 +152,9 @@ export class Wallet {
 
   setXPrivKey(xPrivKey: HDPrivateKey): Promise<void> {
     this.restorationBinding = Symbol()
+    if (this.protectedPaidSendInputs !== undefined) {
+      this.protectedPaidSendInputs = null
+    }
     // TODO: we're just using the first key in the HD addresses for now
     // so that it'll be compatible (mostly) with other HD wallets.
     // We should do something to allow revocations in the future.
@@ -188,13 +199,15 @@ export class Wallet {
         return
       }
       this.stopChronikPollingFallback()
-    } catch (err) {
+      // A deposit can land after its first HTTP snapshot and before the live
+      // subscription is installed. Reconcile once with the listener in place.
+      await this.updateHDUTXOs(isCurrent)
+    } catch {
       if (!isCurrent()) {
         return
       }
       console.warn(
         'Chronik WebSocket unavailable; using HTTP UTXO polling fallback',
-        err,
       )
       this.startChronikPollingFallback()
     }
@@ -331,7 +344,9 @@ export class Wallet {
       this.txIdHandled === handled &&
       this.addressDataByPkh === addressDataByPkh &&
       isCurrentListener?.() !== false
-    const claim = isCurrentListener ? { isCurrent, enteredMutation: false } : undefined
+    const claim = isCurrentListener
+      ? { isCurrent, enteredMutation: false }
+      : undefined
     if (claim) {
       if (!pending) {
         pending = new Map()
@@ -341,7 +356,8 @@ export class Wallet {
     }
     handled.add(txid)
 
-    const isCurrentRun = () => isCurrent() && (!claim || pending?.get(txid) === claim)
+    const isCurrentRun = () =>
+      isCurrent() && (!claim || pending?.get(txid) === claim)
     const owner = claim && {
       storage,
       isCurrent: isCurrentRun,
@@ -436,7 +452,10 @@ export class Wallet {
     } finally {
       const ownsClaim = claim && pending?.get(txid) === claim
       // Keep an admitted prefix bound to the original run after retirement.
-      if (!completed && (!claim || (ownsClaim && (!claim.enteredMutation || isCurrentRun())))) {
+      if (
+        !completed &&
+        (!claim || (ownsClaim && (!claim.enteredMutation || isCurrentRun())))
+      ) {
         handled.delete(txid)
       }
       if (ownsClaim) {
@@ -482,9 +501,9 @@ export class Wallet {
         }
       })
       await apply(utxos, isAddressCurrent)
-    } catch (err) {
+    } catch {
       if (!isCurrentRefresh || (isCurrentRefresh() && isCurrent())) {
-        console.error('error in updateUTXOsFromPkh', err, pkh)
+        console.error('Unable to refresh wallet script outputs')
       }
     }
   }
@@ -541,9 +560,9 @@ export class Wallet {
       this.chronikPollingInFlight = true
       try {
         await this.updateHDUTXOs(owner.isCurrent)
-      } catch (err) {
+      } catch {
         if (owner.isCurrent()) {
-          console.error('Chronik HTTP polling refresh failed', err)
+          console.error('Chronik HTTP polling refresh failed')
         }
       } finally {
         inFlight = false
@@ -614,8 +633,6 @@ export class Wallet {
     const candidates = [...storage.getUtxoMap().values()]
       .filter(utxo => !utxo.frozen)
       .map(utxo => ({ utxo, id: calcUtxoId(utxo), address: utxo.address }))
-    const utxoIds = candidates.map(({ id }) => id)
-    console.log(`Checking UTXOs ${utxoIds}`)
     try {
       const currentByAddress = await this.readLiveOutpointIds(
         candidates.map(({ address }) => address),
@@ -645,10 +662,9 @@ export class Wallet {
           return
         }
         storage.deleteById(id)
-        console.log('Removed stale local UTXO', id)
       }
     } catch (err) {
-      console.error('error fixing UTXOs', err, utxoIds)
+      console.error('Unable to refresh wallet outpoints')
       throw err
     }
   }
@@ -695,7 +711,6 @@ export class Wallet {
             : undefined,
       }
     })
-    console.log(`Checking UTXOs ${candidates.map(({ id }) => id)}`)
     const currentByAddress = await this.readLiveOutpointIds(
       candidates.map(({ address }) => address),
       chronikClient,
@@ -709,12 +724,7 @@ export class Wallet {
     const results = candidates.map(
       ({ id, address, txId, outputIndex, cached }) => {
         const isUnspent = currentByAddress.get(address)?.has(id) === true
-        if (isUnspent) {
-          console.log('UTXO is valid', id)
-          if (!unfreeze) {
-            return true
-          }
-        }
+        if (isUnspent && !unfreeze) return true
         assertCurrent()
         if (
           !cached ||
@@ -724,9 +734,6 @@ export class Wallet {
           cached.outputIndex !== outputIndex
         ) {
           return isUnspent
-        }
-        if (!isUnspent) {
-          console.log('UTXO no longer unspent, deleting local UTXO', id)
         }
         assertCurrent()
         if (isUnspent) {
@@ -752,7 +759,6 @@ export class Wallet {
       const storageUtxos = utxoIds.flatMap(utxoId => {
         const utxo = storage.getById(utxoId)
         if (utxo === undefined) {
-          console.log(`Missing UTXO for ${utxoId}`)
           return []
         }
         return [utxo]
@@ -763,10 +769,13 @@ export class Wallet {
         address,
       }))
       const originalRows = new Map(
-        outpoints.map((outpoint, idx) => [
-          calcUtxoId(outpoint),
-          { utxo: storageUtxos[idx], address: outpoint.address },
-        ] as const),
+        outpoints.map(
+          (outpoint, idx) =>
+            [
+              calcUtxoId(outpoint),
+              { utxo: storageUtxos[idx], address: outpoint.address },
+            ] as const,
+        ),
       )
       if (!isCurrent()) {
         return
@@ -803,7 +812,7 @@ export class Wallet {
         this.unfreezeUtxo(utxoId)
       }
     } catch (err) {
-      console.error('error fixing UTXOs', err, utxoIds)
+      console.error('Unable to reconcile wallet outpoints')
       throw err
     }
   }
@@ -822,9 +831,11 @@ export class Wallet {
           case 'TX_ADDED_TO_MEMPOOL':
           case 'TX_CONFIRMED':
           case 'TX_FINALIZED':
-            console.log('Subscription hit', msg)
             if (isCurrentListener) {
-              await this.updateUTXOsFromTxidForOwner(msg.txid, isCurrentListener)
+              await this.updateUTXOsFromTxidForOwner(
+                msg.txid,
+                isCurrentListener,
+              )
             } else {
               await this.updateUTXOsFromTxid(msg.txid)
             }
@@ -839,7 +850,7 @@ export class Wallet {
             return
         }
       case 'Error':
-        console.error('Error from ws:', msg.msg)
+        console.error('Chronik subscription reported an error')
         return
       case 'Block':
         return
@@ -850,10 +861,12 @@ export class Wallet {
     utxos,
     pubkey,
     allowUnstoredUtxos = false,
+    assertAuthorization,
   }: {
     utxos: Utxo[]
     pubkey: PublicKey
     allowUnstoredUtxos?: boolean
+    assertAuthorization?: () => void
   }) {
     const { storage, chronikClient, isCurrent } = this.captureOutpointLookup()
     let transaction = new Transaction()
@@ -863,8 +876,13 @@ export class Wallet {
 
     const stagedUtxos = []
     const cleanupRows = new Map<string, Utxo | undefined>()
+    const protectedInputs = this.paidSendInputs()
     for (const passedInUtxo of utxos) {
       const id = calcUtxoId(passedInUtxo)
+      assert(
+        !protectedInputs?.has(id.toLowerCase()),
+        'Wallet outpoint is reserved for a paid send',
+      )
       const storedOutpoint = storage.getById(id)
       const outpoint: BuildableUtxo | undefined = storedOutpoint
         ? { ...storedOutpoint }
@@ -874,7 +892,14 @@ export class Wallet {
       if (!outpoint) {
         continue
       }
-      assert(calcUtxoId(outpoint) === id, 'Wallet outpoint does not match its ID')
+      assert(
+        !outpoint.paidSendReservation,
+        'Wallet outpoint is reserved for a paid send',
+      )
+      assert(
+        calcUtxoId(outpoint) === id,
+        'Wallet outpoint does not match its ID',
+      )
       assert(
         !cleanupRows.has(id) || cleanupRows.get(id) === storedOutpoint,
         'Wallet outpoint changed during forwarding preparation',
@@ -912,10 +937,16 @@ export class Wallet {
     // Sign transaction
     transaction = transaction.sign(signingKeys)
 
+    assert(
+      transaction.isFullySigned(),
+      'Forwarding transaction is not fully signed',
+    )
     const txHex = transaction.toString()
     const txid = transaction.txid
     assert(
-      typeof txid === 'string' && txid.length === 64 && /^[0-9a-f]{64}$/.test(txid),
+      typeof txid === 'string' &&
+        txid.length === 64 &&
+        /^[0-9a-f]{64}$/.test(txid),
       'Invalid signed forwarding transaction ID',
     )
     assert(chronikClient, 'missing client in forwardUTXOsToPubkey')
@@ -927,12 +958,51 @@ export class Wallet {
         current === expected && (!current || calcUtxoId(current) === id),
         'Wallet outpoint changed during forwarding',
       )
+      assert(
+        !current?.paidSendReservation &&
+          !this.paidSendInputs()?.has(id.toLowerCase()),
+        'Wallet outpoint is reserved for a paid send',
+      )
       assert(isCurrent())
     }
     for (const [id, expected] of cleanupRows) {
       assertSelectedRow(id, expected)
     }
+    assertAuthorization?.()
+    const canSubmit = () => {
+      if (!isCurrent()) return false
+      try {
+        assertAuthorization?.()
+        return true
+      } catch {
+        return false
+      }
+    }
+    const claimInputs = storage.claimForwardingInputs?.bind(storage)
+    const forwardingClaim = await claimInputs?.(
+      [...cleanupRows.keys()],
+      canSubmit,
+      txid,
+    )
+    assert(
+      !claimInputs || forwardingClaim,
+      'Wallet outpoint has a pending spend',
+    )
+    try {
+      for (const [id, expected] of cleanupRows) {
+        assertSelectedRow(id, expected)
+      }
+      assert(
+        !forwardingClaim || forwardingClaim.isCurrent(),
+        'Wallet forwarding claim is no longer current',
+      )
+      assertAuthorization?.()
+    } catch (error) {
+      await forwardingClaim?.release()
+      throw error
+    }
 
+    // An uncertain submission or incomplete cleanup keeps the local claim.
     try {
       const receipt: unknown = await chronikClient.broadcastTx(txHex)
       assert(
@@ -954,7 +1024,9 @@ export class Wallet {
       }
       for (const [id, expected] of cleanupRows) {
         assertSelectedRow(id, expected)
-        const admission = deleteByIdWithReceipt.call(storage, id)
+        const admission = deleteByIdWithReceipt.call(storage, id, {
+          sync: true,
+        })
         const settlement = admission?.settlement
         assert(settlement && typeof settlement.then === 'function')
         cleanupReceipts.push(
@@ -974,13 +1046,18 @@ export class Wallet {
     if (admissionFailed || settled.includes(false) || !isCurrent()) {
       throw new ForwardingCleanupPendingError(txid)
     }
+    try {
+      await forwardingClaim?.release()
+    } catch {
+      throw new ForwardingCleanupPendingError(txid)
+    }
     return { transaction, usedUtxos: stagedUtxos }
   }
 
   // Bitcore estimate size is horribly broken. This slightly overestimates the transaction size
   // based on the fact that there are varints in several places. This also ensure we don't underrun
   // fees.
-  _estimateSize(transaction: Transaction) {
+  _estimateSize(transaction: Transaction, additionalOutputs = 0) {
     const transactionOverHead = 4 + 9 + 9 + 4
     const maxScriptSize =
       32 /* txid */ +
@@ -992,7 +1069,7 @@ export class Wallet {
       4 /* sequence */
     return (
       transactionOverHead +
-      transaction.outputs.length * 35 +
+      (transaction.outputs.length + additionalOutputs) * 35 +
       transaction.inputs.length * maxScriptSize
     )
   }
@@ -1001,10 +1078,12 @@ export class Wallet {
     transaction,
     signingKeys,
     shuffleChange = true,
+    preserveStampChange = false,
   }: {
     transaction: Transaction
     signingKeys: PrivateKey[]
     shuffleChange?: boolean
+    preserveStampChange?: boolean
   }) {
     // Add change outputs using our HD wallet.  We want multiple outputs following a
     // power distribution, so we don't have to combine lots of outputs at later times
@@ -1017,19 +1096,16 @@ export class Wallet {
     // TODO: Still probably leaks some information about which outputs are non-change
     // NOTE: We are not using Bitcore to set change or estimate the transaction size. It's implementation is incorrect and gen
     let skipAmount = 0
+    const sizeWithChange = () =>
+      preserveStampChange
+        ? this._estimateSize(transaction, 1)
+        : this._estimateSize(transaction) + standardUtxoSize
     // Create change outputs randomly in decreasing orders of magnitude
     for (const changeKey of changeKeys) {
-      const estimatedFutureSize =
-        this._estimateSize(transaction) + standardUtxoSize
+      const estimatedFutureSize = sizeWithChange()
       const delta =
         transaction.inputAmount - transaction.outputAmount - skipAmount
-      console.log(`Available amount for change and fees = ${delta} `)
       if (delta < dustLimit + estimatedFutureSize * minFeePerByte) {
-        console.log(
-          `Can't make another output given currently available funds ${delta} < ${
-            dustLimit + estimatedFutureSize * minFeePerByte
-          }`,
-        )
         // We can't make more outputs without going over the fee.
         break
       }
@@ -1052,7 +1128,6 @@ export class Wallet {
       // NOTE: This may generate a relatively large amount for the fee. We *could*
       // change the output amount to be equal to the (delta - estimatedSize * feePerByte)
       // however, we will sweep it into the first output instead to generate some noise
-      console.log('Generating a change UTXO for amount:', changeOutputAmount)
       // Create the output
       const output = new Transaction.Output({
         script: Script.buildPublicKeyHashOut(
@@ -1064,15 +1139,15 @@ export class Wallet {
     }
 
     if (transaction.outputs.length === 1) {
-      // If we didn't add an output due to the OOM skipping above, *and* there's
-      // significant change, add a change output to avoid burning too many coins
-      // and generating an absurdfee error.
-
+      // A skipped random split can still leave a spendable stamp change output.
       const delta = transaction.inputAmount - transaction.outputAmount
-      const finalSize = this._estimateSize(transaction) + standardUtxoSize
+      const finalSize = sizeWithChange()
       const properFee = Math.ceil(finalSize * minFeePerByte)
       const changeOutputAmount = delta - properFee
-      if (changeOutputAmount >= minimumNewInputAmount) {
+      const minimumChange = preserveStampChange
+        ? dustLimit
+        : minimumNewInputAmount
+      if (changeOutputAmount >= minimumChange) {
         const output = new Transaction.Output({
           script: Script.buildPublicKeyHashOut(
             changeKeys[0].privKey.toPublicKey(),
@@ -1080,10 +1155,6 @@ export class Wallet {
           satoshis: changeOutputAmount,
         })
         transaction = transaction.addOutput(output)
-        console.log(
-          'Generating one-off change output due to random output logic skipping creating any output',
-          output,
-        )
       }
     } else if (transaction.outputs.length > 1) {
       // Sweep change into a randomly provided output.  Helps provide noise and obsfuscation
@@ -1102,37 +1173,12 @@ export class Wallet {
       // Add a small amount to the current output
       transaction.outputs[outputIndex].satoshis += amountToAdd
       transaction._outputAmount += amountToAdd
-      console.log(
-        'Shuffling excess change into existing output',
-        delta,
-        'Fee required',
-        properFee,
-        'Will add',
-        amountToAdd,
-        'To output #',
-        outputIndex,
-      )
     }
     const newIndex = shuffleChange
       ? shuffleArray(transaction.outputs).findIndex(v => v === 0)
       : 0
     // Sign transaction
     transaction = transaction.sign(signingKeys)
-    const finalTxnSize = this._estimateSize(transaction)
-    // Sweep change into a randomly provided output.  Helps provide noise and obsfuscation
-    console.log(
-      'size',
-      finalTxnSize,
-      'outputAmount',
-      transaction.outputAmount,
-      'inputAmount',
-      transaction.inputAmount,
-      'delta',
-      transaction.inputAmount - transaction.outputAmount,
-      'feePerByte',
-      (transaction.inputAmount - transaction.outputAmount) /
-        this._estimateSize(transaction),
-    )
     // Return output location
     return newIndex
   }
@@ -1143,12 +1189,14 @@ export class Wallet {
     addressGenerator,
     utxos,
     transactionOffset = 0,
+    preserveStampChange = false,
   }: {
     amount: number
     desiredMinimumTransactions?: number
     addressGenerator: AddressGenerator
     utxos: Utxo[]
     transactionOffset?: number
+    preserveStampChange?: boolean
   }) {
     let amountLeft = amount
     const transactionBundle = []
@@ -1185,11 +1233,10 @@ export class Wallet {
             standardInputSize) *
             maxFeePerByte
         if (utxos.length === 0) {
-          throw new RangeError(
+          throw new InsufficientFundsError(
             'out of utxos, unable to construct transaction set',
           )
         }
-        console.log(`requisiteSize == ${requisiteSize}`)
         const smallerUtxos = utxos.filter(a => a.satoshis < requisiteSize)
         // Use the biggest UTXO smaller than the amount we're trying to build,
         // or use the smallest UTXO if we don't have a "greatest lower bound" utxo
@@ -1204,10 +1251,10 @@ export class Wallet {
           1,
         )
         stagedUtxos.push(utxoToUse)
-        utxoToUse.script = Script.buildPublicKeyHashOut(
-          utxoToUse.address,
-        ).toHex()
-        transaction.from([Transaction.UnspentOutput.fromObject(utxoToUse)])
+        const script = Script.buildPublicKeyHashOut(utxoToUse.address).toHex()
+        transaction.from([
+          Transaction.UnspentOutput.fromObject({ ...utxoToUse, script }),
+        ])
         signingKeys.push(utxoToUse.privKey)
         const txnSize = this._estimateSize(transaction)
         satoshis += utxoToUse.satoshis
@@ -1220,9 +1267,6 @@ export class Wallet {
           continue
         }
 
-        console.log(
-          `transaction._estimateSize() + standardUtxoSize : ${txnSize} + ${standardUtxoSize}`,
-        )
         const availableAmount =
           satoshis - (txnSize + standardUtxoSize) * minFeePerByte
         // If availableAmount is the minimum, there will be no change output
@@ -1230,12 +1274,10 @@ export class Wallet {
         // in which case we may want to throw this iteration away.
         const amountToUse = Math.min(amountLeft, availableAmount)
         const availableForFeesAndChange = satoshis - amountToUse
-        console.log(`availableForFeesAndChange ${availableForFeesAndChange}`)
         // We subtract out the fees require to generate both the recipients output, and the posibility of change
         const availableForChange =
           availableForFeesAndChange -
           (txnSize + standardUtxoSize) * minFeePerByte
-        console.log(`availableForChange ${availableForChange}`)
         // We have a fairly large overage (more than double fees), but we don't have enough excess to create the output
         if (
           availableForChange > (txnSize + standardUtxoSize) * maxFeePerByte &&
@@ -1243,16 +1285,6 @@ export class Wallet {
         ) {
           console.log(
             "Too much overage to drop and can't generate a change output. Add another input",
-          )
-          console.log(
-            `${availableForChange} > ${
-              2 * minimumNewInputAmount
-            } + ${standardUtxoSize} * ${maxFeePerByte}`,
-          )
-          console.log(
-            `${availableForChange} < ${
-              minimumNewInputAmount + standardUtxoSize * minFeePerByte
-            }`,
           )
           // Try adding another UTXO so we can generate change
           continue
@@ -1264,11 +1296,6 @@ export class Wallet {
         if (overage > 0 && overage < minimumNewInputAmount) {
           console.log(
             "If we made this transaction, we wouldn't be able to make another. Add another UTXO here",
-          )
-          console.log(
-            `Amount left < minimumNewInputAmount: ${
-              amountLeft - amountToUse
-            } < ${minimumNewInputAmount}`,
           )
           continue
         }
@@ -1291,7 +1318,11 @@ export class Wallet {
       transactionNumber += 1
 
       amountLeft -= amountToUse
-      const outputIndex = this.finalizeTransaction({ transaction, signingKeys })
+      const outputIndex = this.finalizeTransaction({
+        transaction,
+        signingKeys,
+        preserveStampChange,
+      })
       // We can't make this transaction any bigger
       if (this._estimateSize(transaction) > maximumTransactionSize) {
         throw new RangeError(
@@ -1307,17 +1338,65 @@ export class Wallet {
     return transactionBundle
   }
 
+  offlineFeePlanner(
+    inputs: Set<string>,
+    funding: string,
+    verifiedPairInputs: Utxo[] = [],
+  ) {
+    const address = this.myAddress?.toCashAddress()
+    const privKey = this.identityPrivKey
+    assert(this.networkName === 'testnet' && address && privKey)
+    assert(typeof funding === 'string' && funding.length <= maxSnapshotBytes)
+    const snapshot = JSON.parse(funding)
+    reviewFunding(snapshot, address)
+    const candidates: Utxo[] = snapshot.outputs.map(
+      (coin: { txid: string; outIdx: number; sats: string }) => ({
+        address,
+        privKey,
+        txId: coin.txid,
+        outputIndex: coin.outIdx,
+        satoshis: Number(coin.sats),
+        type: 'p2pkh',
+      }),
+    )
+    const binding = this.restorationBinding
+    return <T>(construct: () => T) =>
+      this.withPlannedTransactionInputs(inputs, () => {
+        assert(this.restorationBinding === binding)
+        this.offlineFeeInputs = [...candidates, ...verifiedPairInputs]
+        try {
+          return construct()
+        } finally {
+          this.offlineFeeInputs = undefined
+        }
+      })
+  }
+
+  withPlannedTransactionInputs<T>(inputs: Set<string>, construct: () => T): T {
+    assert(
+      !this.plannedTransactionInputs,
+      'Transaction planning already active',
+    )
+    this.plannedTransactionInputs = inputs
+    try {
+      return construct()
+    } finally {
+      this.plannedTransactionInputs = undefined
+    }
+  }
+
   constructTransactionSet({
     addressGenerator,
     amount,
+    isStamp = false,
   }: {
     addressGenerator: AddressGenerator
     amount: number
+    isStamp?: boolean
   }) {
+    const plannedInputs = this.plannedTransactionInputs
     // Don't use frozen utxos.
-    const utxos = [...this.storage.getUtxoMap().values()].filter(
-      utxo => !utxo.frozen,
-    )
+    const utxos = this.spendableUtxos(plannedInputs)
     utxos.sort((a, b) => a.satoshis - b.satoshis)
     // Coin selection
     const transactionBundle = []
@@ -1328,10 +1407,14 @@ export class Wallet {
         addressGenerator,
         utxos,
         transactionOffset: transactionBundle.length,
+        preserveStampChange: isStamp && this.networkName === 'testnet',
       }),
     )
     for (const transaction of transactionBundle) {
-      transaction.usedUtxos.forEach(utxo => this.freezeUtxo(utxo))
+      for (const utxo of transaction.usedUtxos) {
+        if (plannedInputs) plannedInputs.add(calcUtxoId(utxo).toLowerCase())
+        else this.freezeUtxo(utxo)
+      }
     }
     return transactionBundle
   }
@@ -1341,6 +1424,7 @@ export class Wallet {
   }: {
     outputs: Utxo[] | Transaction.Output[]
   }) {
+    const plannedInputs = this.plannedTransactionInputs
     let transaction = new Transaction()
 
     // Add outputs
@@ -1353,9 +1437,9 @@ export class Wallet {
     const signingKeys = []
 
     const amountRequired = transaction.outputAmount
-    const sortedUtxos: BuildableUtxo[] = [...this.storage.getUtxoMap().values()]
-      .filter(utxo => !utxo.frozen)
-      .sort((utxoA, utxoB) => utxoB.satoshis - utxoA.satoshis)
+    const sortedUtxos: BuildableUtxo[] = this.spendableUtxos(
+      plannedInputs,
+    ).sort((utxoA, utxoB) => utxoB.satoshis - utxoA.satoshis)
 
     const biggerUtxos = sortedUtxos.filter(
       a =>
@@ -1380,21 +1464,24 @@ export class Wallet {
         break
       }
       usedUtxos.push(utxo)
-      const address = utxo.address
-      utxo.script = Script.buildPublicKeyHashOut(address).toHex()
+      const script = Script.buildPublicKeyHashOut(utxo.address).toHex()
       // Grab private key
       signingKeys.push(utxo.privKey)
       transaction = transaction.from([
-        Transaction.UnspentOutput.fromObject(utxo),
+        Transaction.UnspentOutput.fromObject({ ...utxo, script }),
       ])
       satoshis += utxo.satoshis
     }
 
     if (satoshis < amountRequired) {
-      throw Error('insufficient funds')
+      throw new InsufficientFundsError('insufficient funds')
     }
 
-    usedUtxos.map(utxo => this.storage.freezeById(calcUtxoId(utxo)))
+    for (const utxo of usedUtxos) {
+      const id = calcUtxoId(utxo)
+      if (plannedInputs) plannedInputs.add(id.toLowerCase())
+      else this.storage.freezeById(id)
+    }
 
     // Add change outputs using our HD wallet.  We want multiple outputs following a
     // power distribution, so we don't have to combine lots of outputs at later times
@@ -1403,21 +1490,6 @@ export class Wallet {
     // A good round number greater than the current dustLimit.
     // We may want to make it some computed value in the future.
     this.finalizeTransaction({ transaction, signingKeys, shuffleChange: false })
-    const finalTxnSize = transaction._estimateSize()
-    // Sweep change into a randomly provided output.  Helps provide noise and obsfuscation
-    console.log(
-      'size',
-      finalTxnSize,
-      'outputAmount',
-      transaction.outputAmount,
-      'inputAmount',
-      transaction.inputAmount,
-      'delta',
-      transaction.inputAmount - transaction.outputAmount,
-      'feePerByte',
-      (transaction.inputAmount - transaction.outputAmount) /
-        transaction._estimateSize(),
-    )
     return { transaction, usedUtxos }
   }
 
@@ -1447,6 +1519,50 @@ export class Wallet {
     }
   }
 
+  setProtectedPaidSendInputs(inputs: readonly string[] | null) {
+    this.protectedPaidSendInputs =
+      inputs && new Set(inputs.map(id => id.toLowerCase()))
+  }
+
+  private paidSendInputs() {
+    assert(
+      this.protectedPaidSendInputs !== null,
+      'Protected wallet inputs are unavailable',
+    )
+    return this.protectedPaidSendInputs
+  }
+
+  protectExportedInputs(outputs: readonly Utxo[]) {
+    const available = this.storage.getSpendableUtxos?.(outputs)
+    const ids = outputs.map(output => calcUtxoId(output).toLowerCase())
+    const protectedIds = this.paidSendInputs()
+    assert(
+      available?.length === outputs.length &&
+        ids.every(id => !protectedIds?.has(id)),
+      'Reviewed payment inputs are unavailable',
+    )
+    // Hold the inputs before yielding to storage. If its acknowledgement is
+    // lost, reopening reloads the committed claims from the desktop journal.
+    this.setProtectedPaidSendInputs([...(protectedIds ?? []), ...ids])
+  }
+
+  private spendableUtxos(excluded?: ReadonlySet<string>): Utxo[] {
+    const protectedInputs = this.paidSendInputs()
+    if (this.offlineFeeInputs) assert(this.storage.getSpendableUtxos)
+    const spendable =
+      this.storage.getSpendableUtxos?.(this.offlineFeeInputs) ??
+      [...this.storage.getUtxoMap().values()].filter(utxo => !utxo.frozen)
+    if (!excluded && !protectedInputs?.size) return spendable
+    const seen = new Set(protectedInputs)
+    for (const id of excluded ?? []) seen.add(id)
+    return spendable.filter(utxo => {
+      const id = calcUtxoId(utxo).toLowerCase()
+      if (seen.has(id)) return false
+      seen.add(id)
+      return true
+    })
+  }
+
   unfreezeUtxo(id: string) {
     // TODO: Nobody should be calling this outside of the wallet
     try {
@@ -1472,7 +1588,6 @@ export class Wallet {
     assert(utxo.txId !== undefined, 'putUtxo utxo wrong format')
     assert(utxo.outputIndex !== undefined, 'putUtxo utxo wrong format')
     // TODO: Nobody should be calling this outside of the wallet
-    console.log(`adding utxo ${calcUtxoId(utxo)}`)
     if (owner && !owner.admitMutation()) {
       return
     }
@@ -1487,7 +1602,6 @@ export class Wallet {
     if (owner && !owner.isCurrent()) {
       return
     }
-    console.log(`deleting utxo ${id}`)
     if (owner && !owner.isCurrent()) {
       return
     }
@@ -1496,7 +1610,7 @@ export class Wallet {
       return
     }
     if (!existing) {
-      console.log(`id not found in UTXO storage ${id}`)
+      console.log('Wallet outpoint already absent')
     }
     // TODO: Nobody should be calling this outside of the wallet
     if (owner && !owner.admitMutation()) {
@@ -1512,6 +1626,6 @@ export class Wallet {
   // the UTXOs have been refreshed.
   clearUtxos() {
     this.restorationBinding = Symbol()
-    this.storage.clear()
+    return this.storage.clear()
   }
 }

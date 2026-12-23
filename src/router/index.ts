@@ -9,6 +9,7 @@ import { createRoutes } from './routes'
 import { useContactStore } from 'src/stores/contacts'
 import { useProfileStore } from 'src/stores/my-profile'
 import { useChatStore } from 'src/stores/chats'
+import { useWalletStore } from 'src/stores/wallet'
 
 const unprotectedRoutes = ['/', '/setup', '/forum', '/changelog']
 const protectedRoutes = ['/forum/new-post']
@@ -24,8 +25,8 @@ async function ensureChatState(address?: string) {
     const contactsStore = useContactStore()
     contactsStore.fetchAndAddContact({ address, contact: {} })
     chatStore.setActiveChat(address)
-  } catch (ex) {
-    console.error('addContactFromNavigation error:', ex)
+  } catch {
+    console.error('Unable to prepare chat navigation')
   }
 }
 
@@ -36,6 +37,19 @@ export default () => {
     from: RouteLocationNormalized,
     next: NavigationGuardNext,
   ) {
+    if (useWalletStore().setupPending) {
+      const publicRoute = unprotectedRoutes.some(
+        path =>
+          to.path === path || (path !== '/' && to.path.startsWith(path + '/')),
+      )
+      const protectedRoute = protectedRoutes.some(path =>
+        to.path.startsWith(path),
+      )
+      if (!publicRoute || protectedRoute) {
+        next('/setup')
+        return
+      }
+    }
     if (
       to.fullPath.startsWith('/chat') &&
       to.params.address &&
@@ -47,12 +61,6 @@ export default () => {
     }
 
     const profileStore = useProfileStore()
-    console.log(
-      'Navigating to',
-      to.fullPath,
-      to.params.address,
-      profileStore.profile.name,
-    )
     if (
       profileStore.profile.name ||
       (unprotectedRoutes.some(path => to.fullPath.startsWith(path)) &&

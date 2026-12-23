@@ -4,6 +4,48 @@
       <q-btn dense flat icon="unfold_more">
         <q-menu>
           <q-list style="min-width: 100px">
+            <q-item
+              v-if="canReviewReply"
+              clickable
+              v-close-popup
+              @click="$emit('manageVmDrive')"
+            >
+              <q-item-section>{{
+                $t('chatInput.manageVmDrive')
+              }}</q-item-section>
+            </q-item>
+            <q-item
+              v-if="canReviewReply"
+              clickable
+              v-close-popup
+              @click="$emit('reviewVmReply')"
+            >
+              <q-item-section>{{
+                $t('chatInput.reviewVmReply')
+              }}</q-item-section>
+            </q-item>
+            <q-item
+              v-if="testnet && innerMessage"
+              :disable="sending"
+              clickable
+              v-close-popup
+              @click="$emit('reviewOfflineFee', innerMessage)"
+            >
+              <q-item-section>{{
+                $t('chatInput.reviewOfflineFee')
+              }}</q-item-section>
+            </q-item>
+            <q-item
+              v-if="testnet"
+              :disable="sending"
+              clickable
+              v-close-popup
+              @click="$emit('showPendingPayments')"
+            >
+              <q-item-section>{{
+                $t('chatInput.pendingSignedPayments')
+              }}</q-item-section>
+            </q-item>
             <q-item clickable v-close-popup @click="giveLotusClicked">
               <q-item-section avatar side>
                 <q-icon name="local_florist" />
@@ -47,7 +89,7 @@
                   outlined
                   style="width: 150px"
                   :label="$t('chatInput.stampPrice')"
-                  suffix="XEC"
+                  :suffix="xecUnit"
                   v-model="innerStampAmount"
                   input-class="text-right"
                 />
@@ -78,8 +120,11 @@
         dense
         flat
         icon="send"
+        :aria-label="$t('chatInput.send')"
         class="q-btn"
-        @mousedown.prevent="sendMessage"
+        :disable="sending"
+        @mousedown.prevent
+        @click="sendMessage"
       />
     </q-toolbar>
   </div>
@@ -88,7 +133,7 @@
 <script lang="ts">
 import { defineComponent } from 'vue'
 import emoji from 'node-emoji'
-import { defaultStampAmount } from '../../utils/constants'
+import { defaultStampAmount, networkName, xecUnit } from '../../utils/constants'
 import { processInput } from '../../utils/chat'
 
 export default defineComponent({
@@ -96,9 +141,11 @@ export default defineComponent({
     // Picker
   },
   data() {
-    return {}
+    return { xecUnit, testnet: networkName === 'testnet' }
   },
   props: {
+    sending: Boolean,
+    canReviewReply: Boolean,
     message: {
       type: String,
       default: () => '',
@@ -107,25 +154,32 @@ export default defineComponent({
       type: Number,
       default: () => defaultStampAmount,
     },
+    inputScope: { type: Object, required: true },
   },
   emits: [
     'update:message',
     'update:stampAmount',
     'sendMessage',
+    'reviewOfflineFee',
+    'reviewVmReply',
+    'manageVmDrive',
+    'showPendingPayments',
     'giveLotusClicked',
     'sendFileClicked',
   ],
   methods: {
     // ChatInput drop/paste handler
     async dp(e: ClipboardEvent | DragEvent) {
+      const scope = this.inputScope
       const items =
         'clipboardData' in e ? e.clipboardData?.items : e.dataTransfer?.items
       if (!items) {
-        console.error('No items found in DP event handler', e)
+        console.error('No image data available for chat input')
         return
       }
       const blob = await processInput(items)
-      return blob ? this.$emit('sendFileClicked', blob) : null
+      if (blob && scope === this.inputScope)
+        this.$emit('sendFileClicked', blob, scope)
     },
     focusInput(e: FocusEvent) {
       if (e.type === 'blur') {
@@ -140,13 +194,13 @@ export default defineComponent({
       inputBox.focus()
     },
     sendMessage() {
-      this.$emit('sendMessage', this.innerMessage)
+      if (!this.sending) this.$emit('sendMessage', this.innerMessage)
     },
     giveLotusClicked() {
       this.$emit('giveLotusClicked')
     },
     sendFileClicked() {
-      this.$emit('sendFileClicked')
+      this.$emit('sendFileClicked', undefined, this.inputScope)
     },
     addEmoji(value: { id: string }) {
       // TODO: This needs to be cursor position aware
@@ -170,7 +224,7 @@ export default defineComponent({
         return this.stampAmount
       },
       set(val: string) {
-        this.$emit('update:stampAmount', Number(val))
+        this.$emit('update:stampAmount', val)
       },
     },
   },

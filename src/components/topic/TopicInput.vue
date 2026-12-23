@@ -13,9 +13,16 @@
       @keydown.enter.exact="sendMessage"
       @mousedown.self.stop
       v-model="innerMessage"
+      :disable="blocked"
       :placeholder="$t('chatInput.placeHolder')"
     />
-    <q-btn dense flat icon="send" @mousedown.prevent="sendMessage" />
+    <q-btn
+      dense
+      flat
+      icon="send"
+      :disable="sending || blocked"
+      @mousedown.prevent="sendMessage"
+    />
   </q-toolbar>
 </template>
 
@@ -33,6 +40,12 @@ export default defineComponent({
     return {}
   },
   props: {
+    sending: Boolean,
+    blocked: Boolean,
+    draftGeneration: {
+      type: Number,
+      required: true,
+    },
     message: {
       type: String,
       default: () => '',
@@ -42,6 +55,7 @@ export default defineComponent({
   methods: {
     // ChatInput drop/paste handler
     async dp(e: ClipboardEvent | DragEvent) {
+      if (this.blocked) return
       const items =
         'clipboardData' in e ? e.clipboardData?.items : e.dataTransfer?.items
       if (!items) {
@@ -52,6 +66,7 @@ export default defineComponent({
       console.log(blob)
     },
     focusInput(e: FocusEvent) {
+      if (this.blocked) return
       if (e.type === 'blur') {
         const relatedTarget = e.relatedTarget as Element
         // Prevent the focus if the target isn't related
@@ -64,7 +79,8 @@ export default defineComponent({
       inputBox.focus()
     },
     sendMessage() {
-      this.$emit('sendMessage', this.innerMessage)
+      if (!this.sending && !this.blocked)
+        this.$emit('sendMessage', this.innerMessage)
     },
   },
   computed: {
@@ -73,10 +89,12 @@ export default defineComponent({
         return this.message
       },
       set(val: string) {
+        const generation = this.draftGeneration
+        if (this.blocked) return
         const replacer = (match: string) => emoji.emojify(match)
         // TODO: Remove emojify
         const emojifiedValue = val.replace(/(:.*:)/g, replacer)
-        this.$emit('update:message', emojifiedValue)
+        this.$emit('update:message', emojifiedValue, generation)
       },
     },
   },

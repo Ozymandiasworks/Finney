@@ -11,7 +11,16 @@ const path = require('path')
 const { configure } = require('quasar/wrappers')
 
 module.exports = configure(function (ctx) {
+  const testnet = process.env.FINNEY_TESTNET_BUILD === '1'
+  const localIndexer = process.env.FINNEY_LOCAL_TEST_INDEXER === '1'
+  const localPort = process.env.FINNEY_SIMULATED_PORT || ''
+  const mailboxPort = process.env.FINNEY_PACKAGED_MAILBOX_PORT || ''
+  const { relayUrl, registryUrl, chronikUrl } = require('./src/utils/network-services')(testnet, localIndexer, localPort, mailboxPort)
   return {
+    htmlVariables: {
+      testnetBuild: testnet,
+      connectionOrigins: [relayUrl, relayUrl.replace('http:', 'ws:'), registryUrl, chronikUrl, chronikUrl.replace(/^http/, 'ws')].join(' '),
+    },
     // app boot file (/src/boot)
     // --> boot files are part of "main.js"
     // https://quasar.dev/quasar-cli/cli-documentation/boot-files
@@ -84,7 +93,11 @@ module.exports = configure(function (ctx) {
     // Full list of options: https://quasar.dev/quasar-cli/quasar-conf-js#Property%3A-build
     build: {
       env: {
-        FINNEY_LOCAL_RELAY_TOKEN: require('./scripts/local-development-token')(),
+        FINNEY_TESTNET_BUILD: testnet ? '1' : '0',
+        FINNEY_LOCAL_TEST_INDEXER: localIndexer ? '1' : '0',
+        FINNEY_SIMULATED_PORT: localPort,
+        FINNEY_PACKAGED_MAILBOX_PORT: mailboxPort,
+        FINNEY_LOCAL_RELAY_TOKEN: mailboxPort ? '' : require('./scripts/local-development-token')(),
       },
       // this is a configuration passed on
       // to the underlying Webpack

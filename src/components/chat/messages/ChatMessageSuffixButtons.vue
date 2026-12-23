@@ -1,5 +1,5 @@
 <template>
-  <div v-if="status === 'error'">
+  <div v-if="status === 'send-failed-before-payment'">
     <q-btn
       icon="replay"
       dense
@@ -10,7 +10,7 @@
     />
   </div>
   <div
-    v-else-if="status === 'confirmed'"
+    v-else-if="status === 'confirmed' || status === 'host-confirmed'"
     @mouseover="mouseoverCheckMobile()"
     @mouseleave="mouseOver = false"
   >
@@ -26,11 +26,12 @@
     <template v-for="button in buttonNames" :key="button">
       <q-btn
         :icon="button"
+        :aria-label="button"
         dense
         flat
         padding="xs"
         class="q-btn"
-        @click="buttonClicked"
+        @click="buttonClicked(button)"
         v-show="mouseOver || showMenu"
       />
     </template>
@@ -71,13 +72,8 @@ export default defineComponent({
       menuClicked() {
         showMenu.value = !showMenu.value
       },
-      buttonClicked(e: Event) {
-        const button = e.target as HTMLElement
-        if (button?.innerText !== 'close') {
-          const buttonType = button?.innerText as ButtonType
-          const clickEvent = `${buttonType}Click` as const
-          emit(clickEvent)
-        }
+      buttonClicked(button: ButtonType) {
+        emit(`${button}Click` as const)
         // Only flip boolean state if using 3-dot menu button on mobile
         if ($q.platform.is.mobile) {
           showMenu.value = !showMenu.value

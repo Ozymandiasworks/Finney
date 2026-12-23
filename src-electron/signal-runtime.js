@@ -1,4 +1,5 @@
-import { rm } from 'fs/promises'
+import { mkdtemp, rm } from 'fs/promises'
+import { join } from 'path'
 import privateState from './private-state'
 import signalStore from './signal-store'
 
@@ -23,7 +24,8 @@ export async function verifySignalRuntime() {
   }
 }
 
-export async function verifyPrivateStateRuntime({ location, safeStorage }) {
+export async function verifyPrivateStateRuntime({ tempRoot, safeStorage }) {
+  const location = await mkdtemp(join(tempRoot, 'finney-private-state-smoke-'))
   const store = await createPrivateStateStore({ location, safeStorage })
   try {
     await store.batch([
@@ -45,7 +47,8 @@ export async function verifyPrivateStateRuntime({ location, safeStorage }) {
       privateState: store,
       identityId: 'smoke',
     })
-    if (!(await staged.store.getIdentityKey()).equals(messagingKey)) {
+    const restoredKey = await staged.store.getIdentityKey()
+    if (!Buffer.from(restoredKey.serialize()).equals(messagingKey.serialize())) {
       throw new Error('Staged Signal store runtime smoke test failed')
     }
     staged.discard()

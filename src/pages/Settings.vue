@@ -49,7 +49,7 @@
                 <div style="height: 2rem"></div>
                 <div class="row">
                   <q-select
-                    v-model="locale"
+                    v-model="draftLocale"
                     :options="localeOptions"
                     :label="$t('settings.languageSelectorCaption')"
                     dense
@@ -84,8 +84,7 @@
 </template>
 
 <script lang="ts">
-import { useI18n } from 'vue-i18n'
-import { localeOptions } from 'src/i18n'
+import { isLocale, localeOptions } from 'src/i18n'
 
 import { defineComponent, ref } from 'vue'
 import { QInput } from 'quasar'
@@ -97,12 +96,11 @@ const msToMinutes = 60000
 
 export default defineComponent({
   setup() {
-    const { locale, fallbackLocale } = useI18n({ useScope: 'global' })
-
     const appearanceStore = useAppearanceStore()
     const contactStore = useContactStore()
     const { updateInterval: storeUpdateInterval } = storeToRefs(contactStore)
-    const { darkMode: storeDarkMode } = storeToRefs(appearanceStore)
+    const { darkMode: storeDarkMode, locale: storeLocale } =
+      storeToRefs(appearanceStore)
 
     return {
       darkMode: ref(storeDarkMode.value),
@@ -110,9 +108,9 @@ export default defineComponent({
       contactRefreshInterval: ref<QInput | null>(null),
       storeDarkMode,
       storeUpdateInterval,
-      locale,
+      draftLocale: ref(storeLocale.value),
+      storeLocale,
       localeOptions,
-      lang: fallbackLocale,
     }
   },
   data() {
@@ -122,6 +120,7 @@ export default defineComponent({
   },
   methods: {
     save() {
+      if (isLocale(this.draftLocale)) this.storeLocale = this.draftLocale
       this.storeDarkMode = this.darkMode
       this.$q.dark.set(this.darkMode)
       this.storeUpdateInterval = this.updateInterval * msToMinutes
@@ -133,17 +132,6 @@ export default defineComponent({
   },
   mounted() {
     this.contactRefreshInterval?.focus()
-  },
-  watch: {
-    lang(lang) {
-      console.log('## language set to:', lang)
-      this.$i18n.locale = lang.value
-
-      import(`quasar/lang/${lang.value}`).then(language => {
-        console.log('## language set to:', lang, 'language=', language)
-        this.$q.lang.set(language.default)
-      })
-    },
   },
 })
 </script>

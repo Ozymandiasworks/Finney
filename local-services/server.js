@@ -2,9 +2,8 @@
 
 // Finney local protocol services (development only).
 //
-// This process intentionally binds only to 127.0.0.1 and stores everything in
-// memory. It exists to validate the migrated Stamp/CashWeb client before any
-// public relay, persistence layer, or real relay-access payment is introduced.
+// Loopback development service. FINNEY_LOCAL_RELAY_DATA selects a directory
+// for durable message deliveries, profiles, and public registry records.
 
 const http = require('http')
 const crypto = require('crypto')
@@ -18,16 +17,19 @@ const {
   HDPublicKey,
   PrivateKey,
   crypto: bitcoreCrypto,
-} = require('../local_modules/bitcore-lib-xec')
+} = require('bitcore-lib-xec')
 
 const relayPb = require('../src/cashweb/relay/relay_pb')
 const wrapperPb = require('../src/cashweb/signed_payload/payload_pb')
 
 const HOST = '127.0.0.1'
-const RELAY_PORT = Number(process.env.FINNEY_RELAY_PORT || 31337)
-const REGISTRY_PORT = Number(process.env.FINNEY_REGISTRY_PORT || 31338)
+const parentPort = process.parentPort
 const TOKEN = require('../scripts/local-development-token')()
-const NETWORK = 'xec-livenet'
+const NETWORK = process.env.FINNEY_RELAY_NETWORK || (process.env.FINNEY_TESTNET_BUILD === '1' ? 'testnet' : 'xec-livenet')
+if (!['xec-livenet', 'testnet'].includes(NETWORK)) throw Error('Unsupported local relay network')
+const services = require('../src/utils/network-services')(NETWORK === 'testnet')
+const RELAY_PORT = Number(process.env.FINNEY_RELAY_PORT || services.relayPort)
+const REGISTRY_PORT = Number(process.env.FINNEY_REGISTRY_PORT || services.registryPort)
 
 // The Electron renderer registers this explicit eCash network during Quasar
 // boot. The standalone local relay is a separate Node process, so it must
@@ -50,7 +52,7 @@ if (!Networks.get(NETWORK)) {
     dnsSeeds: [],
   })
 }
-const SERVICE_LOG = path.resolve(__dirname, '..', 'finney-local-services.log')
+const SERVICE_LOG = process.env.FINNEY_LOCAL_RELAY_LOG || path.resolve(__dirname, '..', 'finney-local-services.log')
 
 function serviceLog(line) {
   try {
@@ -69,15 +71,14 @@ const MAX_MESSAGE_SET_BYTES = 8 * 1024 * 1024
 const MAX_REGISTRY_BYTES = 2 * 1024 * 1024
 const MAX_FORUM_BYTES = 2 * 1024 * 1024
 
-const profiles = new Map()
-const mailboxes = new Map()
-const payloads = new Map()
-const registryKeys = new Map()
+const mailboxDirectory = process.env.FINNEY_LOCAL_RELAY_DATA
+const mailboxes = require('./mailbox-store')(mailboxDirectory && path.join(mailboxDirectory, NETWORK))
+const { profiles, registryKeys } = mailboxes
 const forumMessages = new Map()
 const sockets = new Map()
 
 function cors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*')
+  res.setHeader('Access-Control-Allow-Origin', parentPort ? 'finney-testnet://wallet' : '*')
   res.setHeader('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type')
   res.setHeader('Cache-Control', 'no-store')
@@ -100,20 +101,107 @@ function isAuthorized(req, url) {
   return header === TOKEN || query === TOKEN
 }
 
+async function readPairedFile(file, limit) {
+  const handle = await fs.promises.open(file, 'r')
+  let raw
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || !stat.size || stat.size > limit) throw Error('Invalid paired file size')
+    raw = Buffer.alloc(stat.size)
+    let offset = 0
+    while (offset < raw.length) {
+      const { bytesRead } = await handle.read(raw, offset, raw.length - offset, offset)
+      if (!bytesRead) throw Error('Incomplete paired file')
+      offset += bytesRead
+    }
+  } finally { await handle.close() }
+  return raw
+}
+
+// Only the configured, content-addressed card can be read through this route.
+async function pairedContact(walletAddress) {
+  const file = process.env.FINNEY_PAIRED_CONTACT_FILE
+  if (!file) return null
+  const name = path.basename(file)
+  if (!/^[0-9a-f]{64}\.finney-contact\.json$/.test(name)) throw Error('Invalid paired contact filename')
+  const raw = await readPairedFile(file, 6 * 1024 * 1024)
+  if (sha256(raw).toString('hex') !== name.slice(0, 64)) throw Error('Paired contact file changed')
+  const record = JSON.parse(raw.toString('utf8'))
+  if (Object.keys(record).sort().join(',') !== 'address,format,profile,registry' ||
+      record.format !== 'finney-public-contact-v1' || !/^ectest:[a-z0-9]+$/.test(record.address) ||
+      record.address === walletAddress) throw Error('Invalid paired contact')
+  for (const value of [record.registry, record.profile]) {
+    if (typeof value !== 'string') throw Error('Invalid signed contact record')
+    const bytes = Buffer.from(value, 'base64')
+    if (!bytes.length || bytes.length > MAX_PROFILE_BYTES || bytes.toString('base64') !== value ||
+        addressFromPubKey(wrapperPb.SignedPayload.deserializeBinary(bytes).getPublicKey_asU8()) !== record.address)
+      throw Error('Paired contact identity mismatch')
+  }
+  return record
+}
+
+async function pairedFunding(walletAddress) {
+  const file = process.env.FINNEY_PAIRED_FUNDING_FILE
+  if (!file) return null
+  if (path.basename(file) !== walletAddress.slice('ectest:'.length) + '.finney-funding.json')
+    throw Error('Unexpected paired funding filename')
+  const { maxSnapshotBytes, reviewFunding } = require('../src/utils/testnet-funding')
+  const snapshot = JSON.parse((await readPairedFile(file, maxSnapshotBytes)).toString('utf8'))
+  reviewFunding(snapshot, walletAddress)
+  if (Object.keys(snapshot).sort().join(',') !== 'address,format,observedAt,outputScript,outputs,tipHash,tipHeight' ||
+      snapshot.outputs.some(coin => Object.keys(coin).sort().join(',') !== 'blockHeight,outIdx,rawTx,sats,txid'))
+    throw Error('Unexpected paired funding fields')
+  return snapshot
+}
+
+async function pairedBalance(owner) {
+  const fundingFile = process.env.FINNEY_PAIRED_FUNDING_FILE
+  if (!fundingFile || process.env.FINNEY_PAIRED_OFFLINE_HISTORY !== '1') return
+  if (path.basename(fundingFile) !== owner.slice(7) + '.finney-funding.json')
+    throw Error('Unexpected funding file for paired balance')
+  const card = await pairedContact(owner)
+  if (!card) return
+  const file = path.join(path.dirname(fundingFile), owner.slice(7) + '.finney-balance.json')
+  const { maxSnapshotBytes, inspectPairedBalance } = require('../src/utils/testnet-funding')
+  const bytes = await readPairedFile(file, maxSnapshotBytes).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+  if (!bytes) return null
+  const record = JSON.parse(bytes.toString('utf8'))
+  inspectPairedBalance(record, owner, card.address)
+  return record
+}
+
+const oversizedRequestSockets = new WeakSet()
+const pendingHttpRequests = new WeakMap()
+
+function canUpgrade(req) {
+  return !oversizedRequestSockets.has(req.socket) &&
+    !pendingHttpRequests.has(req.socket)
+}
+
 function readBody(req, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let size = 0
+    let oversized = false
     req.on('data', chunk => {
+      if (oversized) return
       size += chunk.length
       if (size > maxBytes) {
+        oversized = true
+        chunks.length = 0
+        if (req.socket) oversizedRequestSockets.add(req.socket)
+        req.pause()
         reject(Object.assign(new Error('request too large'), { statusCode: 413 }))
-        req.destroy()
         return
       }
       chunks.push(chunk)
     })
-    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('end', () => {
+      if (!oversized) resolve(Buffer.concat(chunks))
+    })
     req.on('error', reject)
   })
 }
@@ -249,12 +337,159 @@ function notifyMailbox(address, message) {
   }
 }
 
+async function queuePairedOutgoing(address, validated) {
+  const owner = process.env.FINNEY_PAIRED_WALLET_ADDRESS
+  const directory = process.env.FINNEY_PAIRED_OUTBOX
+  if (NETWORK !== 'testnet' || !directory || !owner || !process.env.FINNEY_PAIRED_CONTACT_FILE) return
+  const selected = validated.filter(({ message, stampTotal }) => stampTotal === 546 &&
+    message.getScheme() === 1 && message.getStamp().getStampOutpointsList().length === 1 &&
+    message.getSourcePublicKey_asU8().length && addressFromPubKey(message.getSourcePublicKey_asU8()) === owner)
+  if (!selected.length || (await pairedContact(owner)).address !== address) return
+  if (!path.isAbsolute(directory)) throw Error('Expected an absolute paired outbox path')
+  const { publishCandidate } = require('./paid-message-transfer')
+  await fs.promises.mkdir(directory, { recursive: true })
+  for (const { message } of selected) {
+    const copy = relayPb.Message.deserializeBinary(message.serializeBinary())
+    // Receipt time belongs to the local mailbox and can differ on a retry.
+    copy.setReceivedTime(0)
+    const set = new relayPb.MessageSet()
+    set.addMessages(copy)
+    const stamp = copy.getStamp().getStampOutpointsList()[0]
+    const txid = new Transaction(Buffer.from(stamp.getStampTx_asU8())).txid
+    await publishCandidate(directory, { sender: owner, recipient: address, txid }, set.serializeBinary())
+  }
+}
+
+async function storeMessages(address, incoming, opticalReceipt, fromWallet = false) {
+  const validated = incoming.map(message => {
+    const digest = verifyMessageEnvelope(message, address)
+    const { total } = verifyStampCommitment(message)
+    return { message, digest, stampTotal: total }
+  })
+  let receipt
+  if (opticalReceipt) {
+    if (validated.length !== 1) throw Error('Expected one paired payment')
+    const [{ message, digest }] = validated
+    receipt = { ...opticalReceipt, payloadDigest: digest, pairedCard: path.basename(process.env.FINNEY_PAIRED_CONTACT_FILE),
+      stampSha256: sha256(message.getStamp().serializeBinary()).toString('hex') }
+  }
+  const accepted = await mailboxes.add(address, validated, receipt)
+  for (const message of accepted) {
+    try { notifyMailbox(address, message) }
+    catch { console.error('[relay] unable to notify mailbox') }
+  }
+  if (accepted.length) serviceLog(`[relay] accepted ${accepted.length} message(s)`)
+  if (fromWallet) {
+    try { await queuePairedOutgoing(address, validated) }
+    catch {
+      // Keep the wallet's existing paid operation retryable if the paired
+      // media or disk is temporarily unavailable. Never submit a second stamp.
+      throw Object.assign(Error('Unable to queue the paid message for the paired wallet'), { statusCode: 503 })
+    }
+  }
+}
+
+// This directory is a trusted host-confirmed queue (read-only media in the
+// offline guest). Never treat files from a peer's unverified outbox as receipts.
+function watchConfirmedInbox(directory, owner) {
+  if (!directory) return
+  if (NETWORK !== 'testnet' || !mailboxDirectory || !path.isAbsolute(directory) ||
+      !/^ectest:[a-z0-9]+$/.test(owner || '') || !process.env.FINNEY_PAIRED_CONTACT_FILE)
+    throw Error('The confirmed inbox needs a paired testnet wallet and durable mailbox')
+  const { loadTransfer, readConfirmedEnvelope } = require('./paid-message-transfer')
+  let issueReported = false
+  async function scan() {
+    let hadIssue = false
+    let stage = 'list directory', issue
+    function recordIssue(error) {
+      hadIssue = true
+      const code = String(error?.code || '')
+      issue ||= stage + (/^[A-Z_0-9]{2,40}$/.test(code) ? ' (' + code + ')' : '')
+    }
+    try {
+      let peer
+      for await (const entry of await fs.promises.opendir(directory)) {
+        const name = /^([0-9a-f]{64})\.finney-message\.json$/.exec(entry.name)
+        if (!entry.isFile() || !name || mailboxes.hasTransferReceipt(owner, name[1])) continue
+        stage = 'read paired contact'
+        peer ||= await pairedContact(owner)
+        const expected = { sender: peer.address, recipient: owner, txid: name[1] }
+        try {
+          stage = 'read transfer file'
+          const { envelope, receipt } = await loadTransfer(directory, expected.txid)
+          if (receipt.sender === owner && receipt.recipient === peer.address) continue
+          stage = 'check confirmed envelope'
+          const set = readConfirmedEnvelope(expected, envelope, receipt)
+          stage = 'store confirmed message'
+          await storeMessages(owner, set.getMessagesList(), { ...expected, network: 'ectest', height: receipt.height })
+        } catch (error) { recordIssue(error) }
+        stage = 'list directory'
+      }
+    } catch (error) {
+      // The read-only disc may be absent while the host changes media.
+      if (error.code !== 'ENOENT') recordIssue(error)
+    }
+    if (hadIssue && !issueReported) serviceLog('[relay] unable to import a paired inbox record during ' + issue)
+    issueReported = hadIssue
+    setTimeout(scan, 2000).unref()
+  }
+  void scan()
+}
+
 async function relayHandler(req, res) {
   cors(res)
   if (req.method === 'OPTIONS') return send(res, 204, Buffer.alloc(0))
 
   const url = new URL(req.url, `http://${HOST}:${RELAY_PORT}`)
   const parts = url.pathname.split('/').filter(Boolean)
+
+  if (req.method === 'GET' && parts.length === 3 && parts[0] === 'paired-incoming') {
+    if (req.headers.authorization !== TOKEN) return send(res, 401, Buffer.alloc(0))
+    const [, owner, txid] = parts
+    if (NETWORK !== 'testnet' || process.env.FINNEY_PAIRED_OFFLINE_HISTORY !== '1' ||
+        !process.env.FINNEY_PAIRED_CONFIRMED_INBOX || !process.env.FINNEY_PAIRED_CONTACT_FILE ||
+        owner !== process.env.FINNEY_PAIRED_WALLET_ADDRESS || !/^[0-9a-f]{64}$/.test(txid))
+      return send(res, 404, Buffer.alloc(0))
+    const proof = mailboxes.transferReceipt(owner, txid)
+    if (!proof || proof.pairedCard !== path.basename(process.env.FINNEY_PAIRED_CONTACT_FILE))
+      return send(res, 404, Buffer.alloc(0))
+    return json(res, 200, proof)
+  }
+
+  if (req.method === 'GET' && parts.length === 3 && parts[0] === 'paired-payment') {
+    if (req.headers.authorization !== TOKEN) return send(res, 401, Buffer.alloc(0))
+    const [, owner, txid] = parts
+    const directory = process.env.FINNEY_PAIRED_CONFIRMED_INBOX
+    if (NETWORK !== 'testnet' || process.env.FINNEY_PAIRED_OFFLINE_HISTORY === '0' || !directory || !path.isAbsolute(directory) ||
+        owner !== process.env.FINNEY_PAIRED_WALLET_ADDRESS || !/^ectest:[a-z0-9]+$/.test(owner) ||
+        !/^[0-9a-f]{64}$/.test(txid)) return send(res, 404, Buffer.alloc(0))
+    try {
+      const peer = await pairedContact(owner)
+      if (!peer) return send(res, 404, Buffer.alloc(0))
+      const { loadTransfer, readConfirmedEnvelope } = require('./paid-message-transfer')
+      const { receipt, envelope } = await loadTransfer(directory, txid)
+      readConfirmedEnvelope({ sender: owner, recipient: peer.address, txid }, envelope, receipt)
+      return json(res, 200, { ...receipt, envelopeSha256: sha256(envelope).toString('hex') })
+    } catch (error) {
+      return send(res, error.code === 'ENOENT' ? 404 : 422, Buffer.alloc(0))
+    }
+  }
+
+  if (req.method === 'GET' && parts.length === 2 && ['paired-contact', 'paired-funding', 'paired-balance'].includes(parts[0])) {
+    if (req.headers.authorization !== TOKEN) return send(res, 401, Buffer.alloc(0))
+    const owner = normalizeAddress(parts[1])
+    if (NETWORK !== 'testnet' || !/^ectest:[a-z0-9]+$/.test(owner) || owner !== process.env.FINNEY_PAIRED_WALLET_ADDRESS)
+      return send(res, 404, Buffer.alloc(0))
+    try {
+      const readers = { 'paired-contact': pairedContact, 'paired-funding': pairedFunding, 'paired-balance': pairedBalance }
+      const record = await readers[parts[0]](owner)
+      if (parts[0] === 'paired-balance' && record === null) return send(res, 204, Buffer.alloc(0))
+      return record ? json(res, 200, record) : send(res, 404, Buffer.alloc(0))
+    } catch (error) {
+      if (error.code === 'ENOENT') return send(res, 404, Buffer.alloc(0))
+      throw error
+    }
+  }
 
   if (req.method === 'GET' && url.pathname === '/health') {
     return json(res, 200, {
@@ -275,7 +510,7 @@ async function relayHandler(req, res) {
       if (!isAuthorized(req, url)) return send(res, 401, Buffer.alloc(0))
       const raw = await readBody(req, MAX_PROFILE_BYTES)
       wrapperPb.SignedPayload.deserializeBinary(raw)
-      profiles.set(address, raw)
+      await profiles.set(address, raw)
       return send(res, 204, Buffer.alloc(0))
     }
   }
@@ -294,7 +529,7 @@ async function relayHandler(req, res) {
       verifyMessageEnvelope(message, address)
       verifyStampCommitment(message)
     }
-    serviceLog(`[preflight] accepted ${incoming.length} message(s) for ${address}`)
+    serviceLog(`[preflight] accepted ${incoming.length} message(s)`)
     return send(res, 204, Buffer.alloc(0))
   }
 
@@ -304,8 +539,8 @@ async function relayHandler(req, res) {
       if (!isAuthorized(req, url)) return send(res, 401, Buffer.alloc(0))
       const start = Number(url.searchParams.get('start_time') || 0)
       const end = Number(url.searchParams.get('end_time') || Number.MAX_SAFE_INTEGER)
-      const mailbox = mailboxes.get(address) || []
-      const selected = mailbox.filter(message => {
+      const messages = mailboxes.messages(address)
+      const selected = messages.filter(message => {
         const t = message.getReceivedTime()
         return t >= start && t <= end
       })
@@ -318,45 +553,14 @@ async function relayHandler(req, res) {
       const incoming = set.getMessagesList()
       if (incoming.length === 0) return send(res, 400, Buffer.from('empty message set'))
 
-      const mailbox = mailboxes.get(address) || []
-      for (const message of incoming) {
-        const digest = verifyMessageEnvelope(message, address)
-        const stamp = verifyStampCommitment(message)
-        message.setReceivedTime(Date.now())
-        const payload = message.getPayload_asU8()
-        if (digest && payload.length > 0) payloads.set(`${address}:${digest}`, Buffer.from(payload))
-
-        // Deduplicate by payload digest. This also makes client retries safe.
-        const exists = mailbox.some(existing =>
-          Buffer.from(existing.getPayloadDigest_asU8()).equals(
-            Buffer.from(message.getPayloadDigest_asU8()),
-          ),
-        )
-        if (!exists) {
-          mailbox.push(message)
-          notifyMailbox(address, message)
-          const acceptedLine =
-            `[relay] accepted ${digest || '<no-digest>'} for ${address} ` +
-            `(${stamp.total} sat stamp across ${stamp.outputs} output(s))`
-          console.log(acceptedLine)
-          serviceLog(acceptedLine)
-        }
-      }
-      mailboxes.set(address, mailbox)
+      await storeMessages(address, incoming, undefined, req.headers.authorization === TOKEN)
       return send(res, 204, Buffer.alloc(0))
     }
 
     if (req.method === 'DELETE') {
       if (!isAuthorized(req, url)) return send(res, 401, Buffer.alloc(0))
       const digest = url.searchParams.get('digest') || ''
-      const mailbox = mailboxes.get(address) || []
-      mailboxes.set(
-        address,
-        mailbox.filter(
-          message => digestHex(message.getPayloadDigest_asU8()) !== digest,
-        ),
-      )
-      payloads.delete(`${address}:${digest}`)
+      await mailboxes.remove(address,digest)
       return send(res, 204, Buffer.alloc(0))
     }
   }
@@ -365,7 +569,7 @@ async function relayHandler(req, res) {
     if (!isAuthorized(req, url)) return send(res, 401, Buffer.alloc(0))
     const address = normalizeAddress(parts.slice(1).join('/'))
     const digest = url.searchParams.get('digest') || ''
-    const raw = payloads.get(`${address}:${digest}`)
+    const raw = mailboxes.payload(address,digest)
     return raw ? send(res, 200, raw) : send(res, 404, Buffer.alloc(0))
   }
 
@@ -398,7 +602,7 @@ async function registryHandler(req, res) {
       if (!isAuthorized(req, url)) return send(res, 401, Buffer.alloc(0))
       const raw = await readBody(req, MAX_REGISTRY_BYTES)
       wrapperPb.SignedPayload.deserializeBinary(raw)
-      registryKeys.set(address, raw)
+      await registryKeys.set(address, raw)
       return send(res, 204, Buffer.alloc(0))
     }
   }
@@ -438,23 +642,62 @@ async function registryHandler(req, res) {
 }
 
 function safeHandler(handler) {
-  return (req, res) => {
-    Promise.resolve(handler(req, res)).catch(err => {
-      const status = err.statusCode || 400
-      const line = `[local-services] ${req.method} ${req.url}: ${err.message || 'error'}`
+  async function serve(req, res) {
+    if (req.socket?.destroyed || oversizedRequestSockets.has(req.socket)) return
+    try {
+      await handler(req, res)
+    } catch (err) {
+      const status = err?.statusCode || 400
+      const responseStatus =
+        Number.isInteger(status) && status >= 400 && status <= 599
+          ? status
+          : 'unknown'
+      const line = '[local-services] Request handler failed (status ' + responseStatus + ')'
       console.error(line)
       serviceLog(line)
-      if (!res.headersSent) send(res, status, Buffer.from(err.message || 'error'))
-      else res.end()
-    })
+      if (!res.headersSent) {
+        if (status === 413) {
+          // Flush the rejection before closing the connection.
+          res.setHeader('Connection', 'close')
+        }
+        const body = typeof err?.message === 'string' ? err.message : 'error'
+        send(res, responseStatus === 'unknown' ? 400 : responseStatus, Buffer.from(body))
+      } else res.end()
+    }
+  }
+
+  return (req, res) => {
+    const socket = req.socket
+    if (!socket) return serve(req, res)
+    // Apply requests on this connection in order. The parser can emit a
+    // pipelined request before the first body has been fully admitted.
+    const previous = pendingHttpRequests.get(socket)
+    const operation = previous
+      ? previous.then(() => serve(req, res))
+      : serve(req, res)
+    pendingHttpRequests.set(socket, operation)
+    const finished = () => {
+      if (pendingHttpRequests.get(socket) === operation) {
+        pendingHttpRequests.delete(socket)
+      }
+    }
+    void operation.then(finished, finished)
   }
 }
 
-const relayServer = http.createServer(safeHandler(relayHandler))
+const relayServer = http.createServer(
+  { shouldUpgradeCallback: canUpgrade },
+  safeHandler(relayHandler),
+)
 const registryServer = http.createServer(safeHandler(registryHandler))
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_SET_BYTES })
 
 relayServer.on('upgrade', (req, socket, head) => {
+  // Earlier Node 24 releases do not support shouldUpgradeCallback.
+  if (!canUpgrade(req)) {
+    socket.destroy()
+    return
+  }
   const url = new URL(req.url, `http://${HOST}:${RELAY_PORT}`)
   const parts = url.pathname.split('/').filter(Boolean)
   if (parts[0] !== 'ws' || !parts[1] || !isAuthorized(req, url)) {
@@ -474,7 +717,7 @@ wss.on('connection', ws => {
   const set = sockets.get(address) || new Set()
   set.add(ws)
   sockets.set(address, set)
-  console.log(`[relay] websocket open for ${address}`)
+  console.log('[relay] websocket opened')
   ws.on('close', () => {
     set.delete(ws)
     if (set.size === 0) sockets.delete(address)
@@ -482,29 +725,48 @@ wss.on('connection', ws => {
 })
 
 function listen(server, port, label) {
-  server.listen(port, HOST, () => {
-    console.log(`${label}: http://${HOST}:${port}`)
-  })
-  server.on('error', err => {
-    console.error(`${label} failed:`, err.message)
-    process.exitCode = 1
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, HOST, () => {
+      server.removeListener('error', reject)
+      console.log(`${label}: http://${HOST}:${server.address().port}`)
+      resolve()
+    })
   })
 }
 
 console.log('Finney local services (development only)')
-console.log('Storage: memory only; nothing is persisted after this process exits.')
+console.log(mailboxDirectory ? 'Storage: durable local mailboxes.' : 'Storage: memory only.')
 console.log('Binding: loopback only (127.0.0.1).')
 console.log(`Diagnostics: ${SERVICE_LOG}`)
-listen(relayServer, RELAY_PORT, 'Relay')
-listen(registryServer, REGISTRY_PORT, 'Registry')
+mailboxes.open().then(async () => {
+  watchConfirmedInbox(process.env.FINNEY_PAIRED_CONFIRMED_INBOX, process.env.FINNEY_PAIRED_WALLET_ADDRESS)
+  await Promise.all([listen(relayServer, RELAY_PORT, 'Relay'), listen(registryServer, REGISTRY_PORT, 'Registry')])
+  if (parentPort) parentPort.postMessage(RELAY_PORT === 0
+    ? { type: 'inbox-ready', relayPort: relayServer.address().port } : 'inbox-ready')
+}).catch(error => {
+  const code = String(error?.code || '')
+  serviceLog('[relay] startup failed' + (/^[A-Z_0-9]{2,40}$/.test(code) ? ' (' + code + ')' : ''))
+  console.error('Unable to open local mailbox storage or listen on the configured ports')
+  void shutdown(1)
+})
 
-function shutdown() {
+let stopping = false
+async function shutdown(code = 0) {
+  if (stopping) return
+  stopping = true
   console.log('\nStopping Finney local services...')
-  for (const set of sockets.values()) for (const ws of set) ws.close()
-  relayServer.close()
-  registryServer.close()
-  setTimeout(() => process.exit(0), 100).unref()
+  for (const set of sockets.values()) for (const ws of set) ws.terminate()
+  try {
+    await Promise.all([relayServer, registryServer].map(server =>
+      new Promise(resolve => server.close(resolve))))
+    await mailboxes.close()
+  } catch { code = 1 }
+  process.exit(code)
 }
 
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
+process.on('SIGINT', () => { void shutdown() })
+process.on('SIGTERM', () => { void shutdown() })
+if (parentPort) parentPort.on('message', event => {
+  if (event.data === 'close-inbox') void shutdown()
+})

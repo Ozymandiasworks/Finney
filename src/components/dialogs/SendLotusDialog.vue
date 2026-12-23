@@ -50,6 +50,8 @@
 import { QInput } from 'quasar'
 import { useChatStore } from 'src/stores/chats'
 import { defineComponent } from 'vue'
+import { parseXecAmount } from 'src/utils/xec-amount'
+import { errorNotify } from 'src/utils/notifications'
 
 export default defineComponent({
   setup() {
@@ -77,7 +79,11 @@ export default defineComponent({
   methods: {
     async sendStealthPayment() {
       const stampAmount = this.getStampAmount(this.address)
-      const amount = Number(this.amount * 100)
+      const amount = parseXecAmount(this.amount)
+      if (amount === null) {
+        errorNotify(new Error(this.$t('invalidXecAmount')))
+        return
+      }
       await this.$relayClient.sendStealthPayment({
         address: this.address,
         amount,

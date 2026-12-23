@@ -101,7 +101,7 @@ async function main() {
   const hashesBefore = { module: digest(source), store: digest(store), test: digest(__filename) }
   const { MessageIterator } = await import(pathToFileURL(source).href)
   const integration = fs.readFileSync(store, 'utf8')
-  assert.match(integration, /import \{ MessageIterator \} from '\.\/message-iterator'/)
+  assert.match(integration, /import \{ MessageIterator(?:, scopedRelayCursorPrefix)? \} from '\.\/message-iterator'/)
   assert.match(
     integration,
     /return new MessageIterator\(this\.db, metadataKeys\.lastServerTime, \(\) =>\s*this\.assertNotClosing\(\),\s*\)/,

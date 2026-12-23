@@ -2,6 +2,7 @@ import { Message, Stamp } from './relay_pb'
 import { PayloadConstructor } from './crypto'
 import { crypto, PrivateKey, PublicKey } from 'bitcore-lib-xec'
 import assert from 'assert'
+import { maxRelayMessageBytes } from '../../utils/constants'
 
 type EncryptionScheme =
   Message.EncryptionSchemeMap[keyof Message.EncryptionSchemeMap]
@@ -110,25 +111,27 @@ export function messageMixin(
     digest() {
       const payloadDigest = message.getPayloadDigest()
       const payload = message.getPayload()
-      const payloadBuffer = Buffer.from(payload)
+      if (payload.length > maxRelayMessageBytes) {
+        throw new Error('Relay payload is too large')
+      }
       switch (payloadDigest.length) {
         case 0:
           if (!payload.length) {
             throw new Error('Missing payload and digest')
           }
-          return crypto.Hash.sha256(payloadBuffer)
+          return crypto.Hash.sha256(Buffer.from(payload))
         case 32:
           assert(
             typeof payloadDigest !== 'string',
             'payload digest is a string',
           )
           if (payload.length) {
-            const computedPayloadDigest = crypto.Hash.sha256(payloadBuffer)
+            const computedPayloadDigest = crypto.Hash.sha256(
+              Buffer.from(payload),
+            )
             const computedDigest = Buffer.from(computedPayloadDigest)
             if (computedDigest.compare(payloadDigest) !== 0) {
-              throw new Error(
-                `Fraudulent payload digest: ${payloadDigest} !== ${computedDigest}`,
-              )
+              throw new Error('Relay payload digest does not match')
             }
           }
           return payloadDigest
@@ -137,19 +140,8 @@ export function messageMixin(
       }
     },
     parse() {
-      const sourcePublicKey = new PublicKey(
-        Buffer.from(message.getSourcePublicKey()),
-      )
-      const destinationPublicKey = new PublicKey(
-        Buffer.from(message.getDestinationPublicKey()),
-      )
-      const payloadDigest = this.digest()
-
       const payloadHmac = message.getPayloadHmac()
-      assert(
-        typeof payloadHmac !== 'string',
-        `payloadHmac is string? ${payloadHmac}`,
-      )
+      assert(typeof payloadHmac !== 'string', 'Invalid relay payload HMAC')
       if (payloadHmac.length !== 32) {
         throw new Error('Unexpected length payload hmac')
       }
@@ -161,14 +153,25 @@ export function messageMixin(
         throw new Error('Unexpected payload size')
       }
       const salt = message.getSalt()
-      assert(typeof salt !== 'string', `Salt is string? ${salt}`)
+      assert(typeof salt !== 'string', 'Invalid relay salt')
       const stamp = message.getStamp()
       assert(stamp, 'Message missing stamp?')
       const encryptionScheme = message.getScheme()
+      const sourceKey = message.getSourcePublicKey()
+      const destinationKey = message.getDestinationPublicKey()
+      const publicKeyLength = (length: number) => length === 33 || length === 65
+      assert(
+        typeof sourceKey !== 'string' &&
+          typeof destinationKey !== 'string' &&
+          publicKeyLength(sourceKey.length) &&
+          publicKeyLength(destinationKey.length),
+        'Invalid relay public key encoding',
+      )
+      const payloadDigest = this.digest()
 
       return new ParsedMessage(
-        sourcePublicKey,
-        destinationPublicKey,
+        new PublicKey(Buffer.from(sourceKey)),
+        new PublicKey(Buffer.from(destinationKey)),
         message.getReceivedTime(),
         salt,
         stamp,

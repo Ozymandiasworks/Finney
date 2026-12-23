@@ -33,8 +33,20 @@
       <q-separator />
       <q-item clickable>
         <q-item-section @click="receiveLotus">
-          <q-item-label>{{ $t('chatList.balance') }}</q-item-label>
-          <q-item-label caption>{{ formattedBalance }}</q-item-label>
+          <q-item-label>{{
+            paired
+              ? $t('receiveBitcoinDialog.pairedFunds', {
+                  height: paired.tipHeight,
+                })
+              : pairedUnavailable
+              ? $t('receiveBitcoinDialog.pairedUnavailable')
+              : walletConnected
+              ? $t('chatList.balance')
+              : $t('receiveBitcoinDialog.savedBalance')
+          }}</q-item-label>
+          <q-item-label v-if="!pairedUnavailable" caption>{{
+            paired ? paired.amount + ' test XEC' : formattedBalance
+          }}</q-item-label>
         </q-item-section>
         <q-item-section v-if="!walletConnected" side>
           <q-btn icon="account_balance_wallet" flat round color="red" />
@@ -65,6 +77,7 @@ import RelayConnectDialog from '../dialogs/RelayConnectDialog.vue'
 import { formatBalance } from '../../utils/formatting'
 import { openChat, openPage } from '../../utils/routes'
 import { useWalletStore } from 'src/stores/wallet'
+import { usePairedBalance } from 'src/stores/paired-balance'
 import { useChatStore } from 'src/stores/chats'
 
 const compactCutoff = 325
@@ -76,6 +89,7 @@ export default defineComponent({
     const { totalUnread } = storeToRefs(chats)
 
     return {
+      balanceStore: usePairedBalance(),
       totalUnread: totalUnread,
       formattedBalance: computed(() => formatBalance(wallet.balance)),
     }
@@ -120,6 +134,19 @@ export default defineComponent({
     },
   },
   computed: {
+    paired() {
+      const record = this.balanceStore.observation
+      return !this.walletConnected &&
+        record?.owner === this.$wallet.displayAddress
+        ? record
+        : null
+    },
+    pairedUnavailable(): boolean {
+      return (
+        !this.walletConnected &&
+        this.balanceStore.unavailableFor === this.$wallet.displayAddress
+      )
+    },
     relayConnected(): boolean {
       return this.$relay.connected
     },

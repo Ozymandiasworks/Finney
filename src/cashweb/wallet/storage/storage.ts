@@ -1,5 +1,13 @@
 import { Utxo, UtxoId } from '../../types/utxo'
 
+export function isPaidSendReservation(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length === 64 &&
+    /^[a-f0-9]{64}$/.test(value)
+  )
+}
+
 export class UtxoResult implements IteratorYieldResult<Utxo> {
   done: false
   value: Utxo
@@ -64,6 +72,11 @@ export interface UtxoDeleteAdmission {
   readonly projectionFailed: boolean
 }
 
+export interface ForwardingInputClaim {
+  isCurrent(): boolean
+  release(): Promise<void>
+}
+
 export type ReceivedOutputSettlement =
   | 'settled'
   | 'superseded'
@@ -79,12 +92,31 @@ export interface UtxoStore {
   prepareOrdinaryScriptRefresh?(address: string): OrdinaryScriptRefresh
   getById(id: UtxoId): Utxo | undefined
   deleteById(id: UtxoId): void
-  deleteByIdWithReceipt?(id: UtxoId): UtxoDeleteAdmission
+  deleteByIdWithReceipt?(
+    id: UtxoId,
+    options?: { sync?: boolean },
+  ): UtxoDeleteAdmission
   put(outpoint: Utxo): void
   freezeById(outpointId: UtxoId): void
   unfreezeById(outpointId: UtxoId): void
 
   getUtxoMap(): Map<string, Utxo>
+  getSpendableUtxos?(candidates?: readonly Utxo[]): Utxo[]
+  claimForwardingInputs?(
+    ids: readonly UtxoId[],
+    isCurrent: () => boolean,
+    transactionId: string,
+  ): Promise<ForwardingInputClaim | undefined>
+  reservePaidSendInputs?(
+    operation: string,
+    outputs: readonly Utxo[],
+    isCurrent: () => boolean,
+  ): Promise<boolean>
+  releaseUnsubmittedPaidSendInputs?(
+    operation: string,
+    ids: readonly UtxoId[],
+    isCurrent: () => boolean,
+  ): Promise<void>
 
   utxosIter(): Promise<AsyncIterableIterator<Utxo>>
   frozenUtxosIter(): Promise<AsyncIterableIterator<Utxo>>

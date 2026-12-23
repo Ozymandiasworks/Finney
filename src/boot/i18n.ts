@@ -1,7 +1,12 @@
 import { messages, defaultLocale } from 'src/i18n'
 import { boot } from 'quasar/wrappers'
 import { createI18n } from 'vue-i18n'
-// you'll need to create the src/i18n/index.js file too
+import enUS from 'quasar/lang/en-US'
+import fr from 'quasar/lang/fr'
+import { watch } from 'vue'
+import { useAppearanceStore } from 'src/stores/appearance'
+
+const quasarLanguages = { 'en-us': enUS, 'fr-fr': fr }
 
 const i18n = createI18n({
   locale: defaultLocale,
@@ -10,9 +15,18 @@ const i18n = createI18n({
   messages,
 })
 
-export default boot(({ app }) => {
-  // Set i18n instance on app
+export default boot(async ({ app }) => {
   app.use(i18n)
+  const appearance = useAppearanceStore()
+  await appearance.restored
+  watch(
+    () => appearance.locale,
+    locale => {
+      i18n.global.locale = locale
+      app.config.globalProperties.$q.lang.set(quasarLanguages[locale])
+    },
+    { immediate: true, flush: 'sync' },
+  )
 })
 
 export { i18n }

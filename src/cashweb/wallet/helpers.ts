@@ -91,6 +91,48 @@ export function parseLiveUtxoIds(response: unknown) {
 
 const maxXecSatoshis = 21_000_000 * 100_000_000
 
+export function selectLiveReceivedOutpoint(
+  response: unknown,
+  expectedScript: string,
+  output: Pick<Utxo, 'txId' | 'outputIndex' | 'satoshis'>,
+) {
+  if (ownDataValue(response, 'outputScript') !== expectedScript) {
+    throw new Error('Unexpected received output script')
+  }
+  if (
+    !isCanonicalTxid(output.txId) ||
+    !isOutpointIndex(output.outputIndex) ||
+    !Number.isSafeInteger(output.satoshis) ||
+    output.satoshis <= 0 ||
+    output.satoshis > maxXecSatoshis
+  ) {
+    throw new Error('Invalid received outpoint')
+  }
+
+  let seen = false
+  let matched: { confirmed: boolean } | null = null
+  const expectedSats = BigInt(output.satoshis)
+  for (const { row, txId, outputIndex } of readLiveOutpoints(response)) {
+    if (txId !== output.txId || outputIndex !== output.outputIndex) continue
+    const sats = ownDataValue(row, 'sats')
+    const height = ownDataValue(row, 'blockHeight')
+    if (
+      seen ||
+      typeof sats !== 'bigint' ||
+      sats < 0 ||
+      sats > maxXecSatoshis ||
+      typeof height !== 'number' ||
+      !Number.isSafeInteger(height) ||
+      height < -1
+    ) {
+      throw new Error('Invalid matching live received outpoint')
+    }
+    seen = true
+    if (sats === expectedSats) matched = { confirmed: height >= 0 }
+  }
+  return seen ? matched : undefined
+}
+
 export function selectLiveStampOutpoint(
   response: unknown,
   expectedScript: string,
@@ -122,7 +164,7 @@ export function selectLiveStampOutpoint(
   const expectedSats = BigInt(persistedSats)
   const seen = new Set<string>()
   const matching: Array<{ txId: string; outputIndex: number }> = []
-  let exact: (typeof matching)[number] | undefined
+  let exact: typeof matching[number] | undefined
   for (const { row, txId, outputIndex } of readLiveOutpoints(response)) {
     const sats = ownDataValue(row, 'sats')
     if (typeof sats !== 'bigint' || sats < 0 || sats > maxXecSatoshis) {

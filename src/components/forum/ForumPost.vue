@@ -15,25 +15,21 @@
         </q-card-section>
       </q-card-section>
       <q-card-section class="q-ma-none q-pa-none col" vertical>
-        <template
-          v-for="(entry, index) in message.entries.filter(
-            entry => entry.kind === 'post',
-          )"
-          :key="index"
-        >
+        <template v-for="({ entry, url }, index) in postEntries" :key="index">
           <q-card-section
             horizontal
             class="q-ma-none q-pa-none col-grow text-bold"
           >
             <a
-              :href="entry.url"
+              :href="url"
               target="_blank"
-              v-if="entry.url"
+              rel="noopener noreferrer"
+              v-if="url"
               class="post-title"
               >{{ entry.title || 'untitled' }}</a
             >
             <router-link
-              v-if="!entry.url"
+              v-if="!url"
               :to="`/forum/${message.payloadDigest}`"
               class="post-title"
               >{{ entry.title || 'untitled' }}</router-link
@@ -104,6 +100,7 @@ import type { PropType } from 'vue'
 import { storeToRefs } from 'pinia'
 
 import { renderMarkdown } from '../../utils/markdown'
+import { externalHttpUrl } from '../../utils/external-link'
 
 import AMessageReplies from './ForumMessageReplies.vue'
 
@@ -202,6 +199,11 @@ export default defineComponent({
     },
   },
   computed: {
+    postEntries() {
+      return this.message.entries
+        .filter(entry => entry.kind === 'post')
+        .map(entry => ({ entry, url: externalHttpUrl(entry.url) }))
+    },
     timestamp() {
       if (!this.message) {
         return ''

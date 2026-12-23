@@ -168,7 +168,10 @@ export default defineComponent({
   methods: {
     // FIXME: We need a `useWallet` function so we don't need to use the old object API
     refreshContent() {
-      this.refreshMessages({ wallet: this.$wallet, topic: this.topic })
+      void this.refreshMessages({
+        wallet: this.$wallet,
+        topic: this.topic,
+      }).catch(() => console.error('Unable to refresh topic history'))
     },
   },
 })

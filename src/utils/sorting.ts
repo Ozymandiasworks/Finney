@@ -1,4 +1,4 @@
-import { MessageWithReplies } from 'src/stores/forum'
+import type { MessageWithReplies } from 'src/stores/forum'
 
 export const sortModes = <const>['hot', 'top', 'new']
 export type SortMode = typeof sortModes[number]

@@ -16,6 +16,7 @@ import { defineComponent, ref, watch } from 'vue'
 import { QBtn } from 'quasar'
 import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
+import axios from 'axios'
 
 import { defaultContacts, registrys, networkName } from 'src/utils/constants'
 import { RegistryHandler } from 'src/cashweb/registry'
@@ -25,6 +26,9 @@ import { useAppearanceStore } from 'src/stores/appearance'
 import { useProfileStore } from 'src/stores/my-profile'
 import { useContactStore } from 'src/stores/contacts'
 import { useChatStore } from 'src/stores/chats'
+import { useWalletStore } from 'src/stores/wallet'
+import { watchPairedBalance } from 'src/stores/paired-balance'
+import { mountWalletTerminal } from 'src/terminal/wallet-terminal'
 import { openChat } from 'src/utils/routes'
 
 import ContactBookDialog from 'src/components/dialogs/ContactBookDialog.vue'
@@ -42,6 +46,8 @@ export default defineComponent({
     const appearanceStore = useAppearanceStore()
     const { darkMode } = storeToRefs(appearanceStore)
     const myProfile = useProfileStore()
+    const walletStore = useWalletStore()
+    const { setupPending: walletSetupPending } = storeToRefs(walletStore)
 
     const {
       getLastReceived: lastReceived,
@@ -72,6 +78,7 @@ export default defineComponent({
       // it won't be set yet by the time the setupConnections function is called
       // after signing up or logging in.
       relayToken: () => relayClient.token,
+      walletSetupPending,
       contactClicked,
       darkMode,
       lastReceived,
@@ -88,10 +95,26 @@ export default defineComponent({
   },
   data() {
     return {
-      connectionsStarted: false,
+      stopPairedBalance: undefined as undefined | (() => void),
+      stopWalletTerminal: undefined as undefined | (() => void),
+      relayConnection: null as {
+        isCurrent: () => boolean
+        close: () => void
+      } | null,
       notificationPermission:
         typeof Notification !== 'undefined' ? Notification.permission : null,
     }
+  },
+  watch: {
+    walletSetupPending: {
+      handler(pending: boolean) {
+        if (!pending) return
+        this.relayConnection?.close()
+        this.$status.setup = false
+        this.$status.loaded = false
+      },
+      flush: 'sync',
+    },
   },
   methods: {
     promptNotificationPermission() {
@@ -122,7 +145,9 @@ export default defineComponent({
       // has actually been generated/restored.
       const wallet = useWallet()
       const myAddress = wallet.myAddress
-      if (!myAddress || !wallet.identityPrivKey) {
+      const identity = wallet.identityPrivKey
+      if (this.walletSetupPending || !myAddress || !identity) {
+        this.relayConnection?.close()
         this.$status.setup = false
         this.$status.loaded = false
         this.$q.loading.hide()
@@ -130,29 +155,65 @@ export default defineComponent({
       }
 
       if (!this.relayToken()) {
+        this.relayConnection?.close()
         return
       }
-      if (this.connectionsStarted) {
-        return
+      if (this.relayConnection?.isCurrent()) return
+      this.relayConnection?.close()
+
+      const relay = this.$relayClient
+      const relayUrl = relay.url
+      const relayToken = relay.token
+      const walletOwner = wallet.stampRestorationBinding
+      let disposeSocket: (() => void) | undefined
+      let stopLoading: (() => void) | undefined
+      let retryTimer: ReturnType<typeof setTimeout> | undefined
+      const isCurrent = (): boolean =>
+        this.relayConnection?.close === close &&
+        !this.walletSetupPending &&
+        this.$relayClient === relay &&
+        relay.url === relayUrl &&
+        relay.token === relayToken &&
+        this.$wallet === wallet &&
+        wallet.identityPrivKey === identity &&
+        wallet.stampRestorationBinding === walletOwner
+      const hideHistoryLoading = () => {
+        stopLoading?.()
+        stopLoading = undefined
       }
-      this.connectionsStarted = true
+      const close = () => {
+        if (this.relayConnection?.close !== close) return
+        this.relayConnection = null
+        if (retryTimer !== undefined) clearTimeout(retryTimer)
+        hideHistoryLoading()
+        try {
+          disposeSocket?.()
+        } catch {
+          console.error('Unable to close the relay connection')
+        }
+      }
+      this.relayConnection = { isCurrent, close }
       this.$status.setup = true
+      this.$status.loaded = false
 
       console.log('Loading')
       // Setup everything at once. These are independent processes.
       try {
-        this.$relayClient.setUpWebsocket(myAddress)
-      } catch (err) {
-        console.error(err)
+        disposeSocket = relay.setUpWebsocket(myAddress)
+      } catch {
+        console.error('Unable to open relay connection')
       }
 
       // Add default contacts
       for (const defaultContact of defaultContacts) {
         this.addDefaultContact(defaultContact)
       }
-      this.$nextTick(() =>
-        this.refreshContacts().catch(err => console.error(err)),
-      )
+      this.$nextTick(() => {
+        if (!isCurrent()) return
+        return this.refreshContacts().catch(() =>
+          console.error('Unable to refresh contacts'),
+        )
+      })
 
       // Message history is a relay operation. Do not gate the whole GUI on
       // Chronik's WebSocket connection: Tor can delay that socket even while
@@ -160,27 +221,36 @@ export default defineComponent({
       const t0 = performance.now()
       let messageLoadAttempts = 0
       const refreshMessages = () => {
+        if (!isCurrent()) return
         messageLoadAttempts += 1
         const loadingMessage =
           messageLoadAttempts === 1
             ? 'Loading messages'
             : 'Connecting to local relay…'
-        this.$q.loading.show({ message: loadingMessage })
-        this.$relayClient
+        stopLoading = this.$q.loading.show({
+          group: 'initial-relay-history',
+          message: loadingMessage,
+        })
+        void relay
           .refresh()
           .then(() => {
+            if (!isCurrent()) return
             const t1 = performance.now()
             console.log(`Loading messages took ${t1 - t0}ms`)
             this.$status.loaded = true
-            this.$q.loading.hide()
+            hideHistoryLoading()
           })
-          .catch(err => {
-            console.error('Unable to load messages from relay', err)
+          .catch(() => {
+            if (!isCurrent()) return
+            console.error('Unable to load messages from relay')
             if (messageLoadAttempts < 10) {
-              setTimeout(refreshMessages, 500)
+              retryTimer = setTimeout(() => {
+                retryTimer = undefined
+                refreshMessages()
+              }, 500)
               return
             }
-            this.$q.loading.hide()
+            hideHistoryLoading()
             errorNotify(
               new Error(
                 'Unable to load messages from the local Finney relay. Check the local-services window.',
@@ -196,37 +266,44 @@ export default defineComponent({
         networkName,
       })
       // Update registry data if it doesn't exist.
-      handler.getRelayUrl(myAddress.toCashAddress()).catch(() => {
-        if (!wallet.identityPrivKey) {
+      void handler.getRelayUrl(myAddress.toCashAddress()).catch(async err => {
+        if (!isCurrent()) return
+        if (!axios.isAxiosError(err) || err.response?.status !== 404) {
+          console.error('Unable to read relay locator')
           return
         }
-        handler.updateKeyMetadata(this.$relayClient.url, wallet.identityPrivKey)
+        try {
+          await handler.updateKeyMetadata(relayUrl, identity)
+        } catch {
+          console.error('Unable to update relay locator')
+        }
       })
 
       // Update profile if it doesn't exist.
-      this.$relayClient.getRelayData(myAddress).catch(() => {
-        if (!wallet.identityPrivKey) {
+      void relay.getRelayData(myAddress).catch(async err => {
+        if (!isCurrent()) return
+        if (!axios.isAxiosError(err) || err.response?.status !== 404) {
+          console.error('Unable to read relay profile')
           return
         }
         const relayData = this.getRelayData
 
-        this.$relayClient
-          .updateProfile(
-            wallet.identityPrivKey,
+        try {
+          await relay.updateProfile(
+            identity,
             relayData.profile,
             relayData.inbox.acceptancePrice,
           )
-          .catch(err => {
-            console.error(err)
-            // TODO: Move specialization down error displayer
-            if (err.response.status === 413) {
-              errorNotify(new Error(this.$t('profileDialog.avatarTooLarge')))
-              this.$q.loading.hide()
-              throw err
-            }
-            errorNotify(new Error(this.$t('profileDialog.unableContactRelay')))
-            throw err
-          })
+        } catch (error) {
+          if (!isCurrent()) return
+          console.error('Unable to update relay profile')
+          if (axios.isAxiosError(error) && error.response?.status === 413) {
+            errorNotify(new Error(this.$t('profileDialog.avatarTooLarge')))
+            hideHistoryLoading()
+            return
+          }
+          errorNotify(new Error(this.$t('profileDialog.unableContactRelay')))
+        }
       })
     },
   },
@@ -245,9 +322,22 @@ export default defineComponent({
     }
   },
   beforeUnmount() {
+    this.stopPairedBalance?.()
+    this.stopWalletTerminal?.()
+    this.relayConnection?.close()
     document.removeEventListener('keydown', this.shortcutKeyListener)
   },
   mounted() {
+    if (networkName === 'testnet')
+      this.stopPairedBalance = watchPairedBalance(() =>
+        this.$status.setup &&
+        !this.$indexer.connected &&
+        !this.walletSetupPending
+          ? this.$wallet.displayAddress
+          : undefined,
+      )
+    if (networkName === 'testnet' && process.env.MODE === 'electron')
+      this.stopWalletTerminal = mountWalletTerminal(this.$.appContext.app)
     document.addEventListener('keydown', this.shortcutKeyListener)
   },
 })

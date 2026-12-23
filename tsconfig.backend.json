@@ -47,6 +47,7 @@
     "src/types/level/level.d.ts",
     "src/types/level/leveldb.d.ts",
     "src/types/bitcore-lib-xec/bitcore-lib-xec.d.ts",
+    "src/types/global.d.ts",
     "src/cashweb/relay/pAll.ts",
     "src/cashweb/wallet/index.ts",
     "src/cashweb/relay/index.ts",

@@ -127,6 +127,7 @@ declare module 'bitcore-lib-xec' {
     getChangeOutput(): Transaction.Output | null
     getLockTime(): Date | number
 
+    isFullySigned(): boolean
     verify(): string | boolean
     isCoinbase(): boolean
 

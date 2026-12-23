@@ -6,15 +6,16 @@
           <q-card-section>
             <q-input
               label="Offering"
-              v-model="offering"
+              :disable="settingsBlocked"
+              v-model="draft.offering"
               suffix="XEC"
               :rules="[val => Number.parseFloat(val) || 'Invalid number']"
               lazy-rules
             />
             <q-select
               label="Topic"
-              :disable="!!getMessage(parentDigest)"
-              v-model="topic"
+              :disable="settingsBlocked || !!getMessage(parentDigest)"
+              v-model="draft.topic"
               :options="topics"
               @filter="filterTopics"
               use-input
@@ -37,21 +38,31 @@
                 </q-item>
               </template>
             </q-select>
-            <q-input label="Post Title" v-model="title" />
+            <q-input
+              label="Post Title"
+              v-model="draft.title"
+              :disable="settingsBlocked"
+            />
             <q-input
               label="URL"
-              v-model="url"
+              :disable="settingsBlocked"
+              v-model="draft.url"
               :rules="[val => !val || validateUrl(val) || 'Invalid URL']"
               lazy-rules
             />
             <q-card-section class="row q-pa-none">
               <q-card-section class="col-xs-12 col-md q-pa-none q-pr-xs">
-                <q-input label="Message" v-model="message" type="textarea" />
+                <q-input
+                  label="Message"
+                  :disable="settingsBlocked"
+                  v-model="draft.message"
+                  type="textarea"
+                />
               </q-card-section>
 
               <q-card-section
                 class="col-xs-12 col-md-6 q-pa-none q-pt-md"
-                v-show="this.message"
+                v-show="draft.message"
               >
                 <div class="text-weight-bold text-caption">Message Preview</div>
                 <q-card-section class="q-pa-none q-pt-xs">
@@ -67,7 +78,13 @@
               color="negative"
               class="q-ma-sm"
             />
-            <q-btn type="submit" label="Post" color="primary" class="q-ma-sm" />
+            <q-btn
+              type="submit"
+              label="Post"
+              color="primary"
+              class="q-ma-sm"
+              :disable="posting || settingsBlocked"
+            />
           </q-card-actions>
         </q-form>
       </q-card>
@@ -85,24 +102,45 @@
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { computed, defineComponent } from 'vue'
 import { storeToRefs } from 'pinia'
 
 import { renderMarkdown } from '../utils/markdown'
+import { externalHttpUrl } from '../utils/external-link'
 import { useForumStore } from 'src/stores/forum'
 
 import AMessage from '../components/forum/ForumMessage.vue'
 import { errorNotify, infoNotify } from 'src/utils/notifications'
+import { parseXecAmount } from 'src/utils/xec-amount'
+
+type ForumDraft = {
+  offering: string | number
+  topic: string
+  title: string
+  url: string | null
+  message: string
+}
+
+function newForumDraft(topic: string): ForumDraft {
+  return { offering: 10, topic, title: '', url: null, message: '' }
+}
 
 export default defineComponent({
   setup() {
     const forum = useForumStore()
     const { topics, getMessage } = storeToRefs(forum)
+    const settingsAdmission = computed(() => forum.settingsAdmission)
     return {
       getMessage: getMessage,
       availableTopics: topics,
       pushNewTopic: forum.pushNewTopic,
       postMessage: forum.putMessage,
+      settingsAdmission,
+      settingsBlocked: computed(
+        () =>
+          settingsAdmission.value !== 'valid' &&
+          settingsAdmission.value !== 'missing',
+      ),
     }
   },
   components: {
@@ -112,25 +150,62 @@ export default defineComponent({
   props: {},
   data() {
     const forum = useForumStore()
-    const parentDigest = this.$route.params.parentDigest as string
+    const parentDigest =
+      (this.$route.params.parentDigest as string | undefined) ?? ''
     return {
-      offering: 10,
-      topic: forum.index[parentDigest]?.topic ?? '',
+      drafts: new Map([
+        [parentDigest, newForumDraft(forum.index[parentDigest]?.topic ?? '')],
+      ]),
       topics: [] as string[],
-      title: '',
-      url: null,
-      message: '',
       parentDigest,
+      posting: false,
     }
   },
   beforeRouteUpdate(to, from, next) {
-    this.parentDigest = to.params.parentDigest as string
+    const parentDigest = (to.params.parentDigest as string | undefined) ?? ''
+    if (!this.drafts.has(parentDigest)) {
+      this.drafts.set(
+        parentDigest,
+        newForumDraft(this.getMessage(parentDigest)?.topic ?? ''),
+      )
+    }
+    this.parentDigest = parentDigest
     next()
   },
   computed: {
+    draft(): ForumDraft {
+      const draft = this.drafts.get(this.parentDigest)
+      if (!draft) throw new Error('Missing forum draft')
+      return draft
+    },
+    draftOwner() {
+      const wallet = this.$wallet
+      return { wallet, binding: wallet.stampRestorationBinding }
+    },
     markedMessage() {
-      const text: string = this.message
-      return renderMarkdown(text, this.$q.dark.isActive)
+      return renderMarkdown(this.draft.message, this.$q.dark.isActive)
+    },
+  },
+  watch: {
+    settingsAdmission: {
+      handler() {
+        this.drafts.clear()
+        this.drafts.set(
+          this.parentDigest,
+          newForumDraft(this.getMessage(this.parentDigest)?.topic ?? ''),
+        )
+      },
+      flush: 'sync',
+    },
+    draftOwner: {
+      handler() {
+        this.drafts.clear()
+        this.drafts.set(
+          this.parentDigest,
+          newForumDraft(this.getMessage(this.parentDigest)?.topic ?? ''),
+        )
+      },
+      flush: 'sync',
     },
   },
   methods: {
@@ -148,6 +223,7 @@ export default defineComponent({
       val: string,
       done: (val: string, newValueMode: string) => void,
     ) {
+      if (this.settingsBlocked) return
       // Calling done(var) when newValueMode is "add-unique", or done(var, "add-unique")
       // adds "var" content to the model only if is not already set
       // and it resets the input textbox to empty string
@@ -160,46 +236,75 @@ export default defineComponent({
       }
     },
     async post() {
-      const entry = {
-        kind: 'post' as const,
-        title: this.title,
-        url: this.url ? this.url : undefined,
-        message: this.message,
+      if (this.posting || this.settingsBlocked) return
+      const draft = this.draft
+      const submitted = { ...draft }
+      const url = externalHttpUrl(submitted.url)
+      if (submitted.url && !url) {
+        errorNotify({ message: 'Enter an HTTP or HTTPS URL' })
+        return
       }
-      console.log('posting message', entry)
-      if (!entry) {
-        console.error('entry is null in CreatePost.vue post handler')
+      const satoshis = parseXecAmount(submitted.offering)
+      if (satoshis === null) {
+        errorNotify(new Error(this.$t('invalidXecAmount')))
         return
       }
 
+      const owner = this.draftOwner
+      const parentDigest = this.parentDigest
+      const route = this.$route
+      this.posting = true
       try {
         await this.postMessage({
-          wallet: this.$wallet,
-          entry,
-          satoshis: this.offering * 100,
-          topic: this.topic,
-          parentDigest: this.parentDigest,
+          wallet: owner.wallet,
+          entry: {
+            kind: 'post',
+            title: submitted.title,
+            url,
+            message: submitted.message,
+          },
+          satoshis,
+          topic: submitted.topic,
+          parentDigest: parentDigest || undefined,
         })
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        errorNotify(err)
+      } catch (error) {
+        if (this.draftOwner === owner && this.$route === route) {
+          errorNotify(
+            error instanceof Error
+              ? error
+              : new Error('Unable to create forum post'),
+          )
+        }
         return
       } finally {
-        this.back()
+        this.posting = false
       }
-      infoNotify('Post created!')
+
+      const unchanged = (Object.keys(submitted) as (keyof ForumDraft)[]).every(
+        key => draft[key] === submitted[key],
+      )
+      if (
+        this.draftOwner !== owner ||
+        this.drafts.get(parentDigest) !== draft ||
+        !unchanged
+      ) {
+        return
+      }
+      if (this.$route === route) {
+        this.back()
+        infoNotify('Post created!')
+      } else {
+        this.drafts.set(
+          parentDigest,
+          newForumDraft(this.getMessage(parentDigest)?.topic ?? ''),
+        )
+      }
     },
     back() {
       window.history.length > 1 ? this.$router.go(-1) : this.$router.push('/')
     },
     validateUrl(val: string) {
-      try {
-        const url = new URL(val)
-        return !!url
-      } catch (err) {
-        console.log(err)
-        return false
-      }
+      return externalHttpUrl(val) !== undefined
     },
   },
 })

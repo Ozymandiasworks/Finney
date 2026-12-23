@@ -118,7 +118,14 @@ function instrumentIterator(db, gateAt) {
   }
 }
 
-async function withStore(id, entries, gateAt, body) {
+function checkLoadError(error, cause) {
+  assert.equal(error.message, 'Wallet database loadData failed')
+  assert.equal(error.operation, 'loadData')
+  assert.equal(error.cause?.message, cause)
+  return true
+}
+
+async function withStore(id, entries, gateAt, body, expectedLoadFailure) {
   const store = new LevelUtxoStore(path.join(fixtureRoot, id))
   const pending = []
   let seams
@@ -157,7 +164,15 @@ async function withStore(id, entries, gateAt, body) {
     if (seams) seams.release()
     await Promise.allSettled(pending)
     try {
-      await store.Close()
+      if (expectedLoadFailure) {
+        await assert.rejects(store.Close(), error => {
+          assert.equal(error.outpointsClosed, true)
+          assert.equal(error.metadataClosed, true)
+          return checkLoadError(error.operationError, expectedLoadFailure)
+        })
+      } else {
+        await store.Close()
+      }
     } catch (error) {
       cleanupErrors.push({ id, message: error.message })
       if (!failure) failure = error
@@ -272,11 +287,12 @@ async function main() {
         const cache = store.getUtxoMap()
         cache.set('L03-KEEP_0', Object.freeze(record('L03-KEEP')))
         const before = snapshot(cache)
-        await assert.rejects(track(store.loadData()), { message: 'Invalid stored outpoint' })
+        await assert.rejects(track(store.loadData()), error =>
+          checkLoadError(error, 'Invalid stored outpoint'))
         unchanged(store, cache, before)
         assert.equal(seams.cursors[0].state.callbacks, 2)
         return { expectedLateJsonFailure: true, cacheUnchanged: true }
-      })
+      }, 'Invalid stored outpoint')
     }],
     ['L04', async () => {
       const missingId = { outputIndex: 0, privKey: 'PUBLIC-OPAQUE-NOT-A-KEY' }
@@ -284,11 +300,12 @@ async function main() {
         const cache = store.getUtxoMap()
         cache.set('L04-KEEP_0', Object.freeze(record('L04-KEEP')))
         const before = snapshot(cache)
-        await assert.rejects(track(store.loadData()), { message: 'Missing values' })
+        await assert.rejects(track(store.loadData()), error =>
+          checkLoadError(error, 'Missing values'))
         unchanged(store, cache, before)
         assert.equal(seams.cursors[0].state.callbacks, 2)
         return { expectedLateIdFailure: true, cacheUnchanged: true }
-      })
+      }, 'Missing values')
     }],
     ['L05', async () => {
       const normal = record('L05-NORMAL')

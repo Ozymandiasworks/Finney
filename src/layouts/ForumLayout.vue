@@ -31,6 +31,14 @@
       </q-toolbar>
     </q-header>
 
+    <q-banner v-if="settingsBlocked" class="bg-negative text-white">
+      Forum settings could not be loaded. Changes to these settings are not
+      saved.
+      <template #action>
+        <q-btn flat label="Retry loading" @click="retryForumSettings" />
+      </template>
+    </q-banner>
+
     <q-page-container>
       <q-page>
         <q-scroll-area
@@ -45,7 +53,7 @@
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue'
+import { computed, defineComponent } from 'vue'
 import { storeToRefs } from 'pinia'
 
 import { useForumStore } from 'src/stores/forum'
@@ -61,12 +69,19 @@ export default defineComponent({
   setup() {
     const forumStore = useForumStore()
     const { topics, selectedTopic } = storeToRefs(forumStore)
+    const settingsAdmission = computed(() => forumStore.settingsAdmission)
 
     return {
       refreshMessages: forumStore.refreshMessages,
       setSelectedTopic: forumStore.setSelectedTopic,
       topics,
       storeSelectedTopic: selectedTopic,
+      settingsBlocked: computed(
+        () =>
+          settingsAdmission.value !== 'valid' &&
+          settingsAdmission.value !== 'missing',
+      ),
+      retryForumSettings: forumStore.retrySettingsRestore,
     }
   },
   components: { ForumDrawer },
@@ -79,7 +94,10 @@ export default defineComponent({
       this.$emit('toggleMyDrawerOpen')
     },
     refreshContent() {
-      this.refreshMessages({ wallet: this.$wallet, topic: this.selectedTopic })
+      void this.refreshMessages({
+        wallet: this.$wallet,
+        topic: this.selectedTopic,
+      }).catch(() => console.error('Unable to refresh forum history'))
     },
     setTopic(text: string) {
       this.selectedTopic = text

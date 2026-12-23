@@ -93,29 +93,18 @@ export default defineComponent({
             return
           }
           const satoshiAmount = Number(amount.value * 100)
-          relayClient
-            .sendToPubKeyHash({
-              address: address.value,
-              amount: satoshiAmount,
-            })
-            .then(txIds => {
-              const txId = txIds ? txIds[0] : undefined
-              if (txId) {
-                sentTransactionNotify(txId)
-
-                return
-              }
-              sentTransactionNotify()
-            })
-            .catch(err => {
-              console.error(err)
-              errorNotify(new Error('Failed to send transaction'))
-              // Unfreeze UTXOs if stealth tx broadcast fails
-              window.history.length > 1 ? router.go(-1) : router.push('/')
-            })
-        } catch (err) {
-          console.error(err)
-          errorNotify(new Error('Failed to send transaction'))
+          const txIds = await relayClient.sendToPubKeyHash({
+            address: address.value,
+            amount: satoshiAmount,
+          })
+          const txId = txIds?.[0]
+          if (txId) {
+            sentTransactionNotify(txId)
+          } else {
+            errorNotify(new Error('Transaction status could not be confirmed'))
+          }
+        } catch {
+          errorNotify(new Error('Transaction status could not be confirmed'))
         } finally {
           window.history.length > 1 ? router.go(-1) : router.push('/')
         }

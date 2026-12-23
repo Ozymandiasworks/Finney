@@ -1,3 +1,5 @@
+const { createAppDocumentAdmission } = require('./app-document')
+
 const channels = {
   capabilities: 'finney:signal:capabilities',
   publishProfile: 'finney:signal:publish-profile',
@@ -6,11 +8,14 @@ const channels = {
   decrypt: 'finney:signal:decrypt',
 }
 
-function registerSignalIpc({ ipcMain, getWebContents }) {
+function registerSignalIpc({ ipcMain, getWebContents, appUrl }) {
+  const admitted = createAppDocumentAdmission({ getWebContents, appUrl })
+  const assertTrustedSender = event => {
+    if (!admitted(event)) throw new Error('Untrusted Signal IPC sender')
+  }
+
   ipcMain.handle(channels.capabilities, event => {
-    if (event.sender !== getWebContents()) {
-      throw new Error('Untrusted Signal IPC sender')
-    }
+    assertTrustedSender(event)
     return { enabled: false, version: 0 }
   })
 
@@ -21,9 +26,7 @@ function registerSignalIpc({ ipcMain, getWebContents }) {
     channels.decrypt,
   ]) {
     ipcMain.handle(channel, event => {
-      if (event.sender !== getWebContents()) {
-        throw new Error('Untrusted Signal IPC sender')
-      }
+      assertTrustedSender(event)
       throw new Error('Signal messaging is not enabled')
     })
   }

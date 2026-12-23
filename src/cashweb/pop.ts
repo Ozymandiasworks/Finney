@@ -39,21 +39,13 @@ export default {
     }
   },
 
-  async sendPayment(paymentUrl: string, payment: Payment) {
-    const rawPayment = payment.serializeBinary()
-    const response = await axios({
-      method: 'post',
-      headers: {
-        'Content-Type': 'application/bitcoincash-payment',
-        'Accept': 'application/bitcoincash-paymentack',
-      },
-      url: paymentUrl,
-      data: rawPayment,
-    })
-
-    const token = response.headers.authorization
-    const paymentReceipt = response.data
-    return { paymentReceipt, token }
+  async sendPayment(
+    paymentUrl: string,
+    payment: Payment,
+  ): Promise<{ paymentReceipt: unknown; token: string }> {
+    void paymentUrl
+    void payment
+    throw new Error(legacyPaymentDisabledMessage)
   },
 
   async constructPaymentTransaction(

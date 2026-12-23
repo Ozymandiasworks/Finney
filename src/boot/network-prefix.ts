@@ -44,6 +44,41 @@ export default boot(() => {
     ],
   }
 
-  if (!Networks.get(liveNetwork.name)) Networks.add(liveNetwork)
-  if (!Networks.get(testNetwork.name)) Networks.add(testNetwork)
+  const encodingFields = [
+    'name',
+    'alias',
+    'prefix',
+    'pubkeyhash',
+    'privatekey',
+    'scripthash',
+    'xpubkey',
+    'xprivkey',
+  ]
+  const registeredLive = Networks.get(liveNetwork.name)
+  const registrations = [
+    { definition: liveNetwork, registered: registeredLive },
+    { definition: testNetwork, registered: Networks.get(testNetwork.name) },
+  ]
+  for (const { definition, registered } of registrations) {
+    if (
+      registered &&
+      encodingFields.some(
+        field =>
+          Reflect.get(registered, field) !== Reflect.get(definition, field),
+      )
+    ) {
+      throw new Error(
+        'Conflicting eCash network registration for ' + definition.name,
+      )
+    }
+  }
+  const registeredAlias = Networks.get(liveNetwork.alias)
+  if (registeredAlias !== registeredLive) {
+    throw new Error(
+      'Conflicting eCash network registration for ' + liveNetwork.alias,
+    )
+  }
+  for (const { definition, registered } of registrations) {
+    if (!registered) Networks.add(definition)
+  }
 })

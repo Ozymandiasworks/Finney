@@ -60,12 +60,8 @@ export default defineComponent({
           address: this.address,
           payloadDigest: this.payloadDigest,
         })
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        console.error(err)
-        if (err.response) {
-          console.error(err.response)
-        }
+      } catch {
+        console.error('Unable to delete relay message')
       }
     },
   },

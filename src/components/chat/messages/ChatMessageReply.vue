@@ -1,5 +1,12 @@
 <template>
-  <div :class="replyOverlay" @click="$emit('replyDivClick', replyDigest)">
+  <div
+    :role="canNavigate ? 'button' : undefined"
+    :tabindex="canNavigate ? 0 : undefined"
+    :aria-label="canNavigate ? $t('chatMessage.openOriginal') : undefined"
+    @click="openOriginal"
+    @keydown.enter.self.prevent="openOriginal"
+    @keydown.space.self.prevent="openOriginal"
+  >
     <div class="q-mb-sm reply">
       <div class="row">
         <div class="col q-px-sm q-py-sm">
@@ -51,38 +58,31 @@ export default defineComponent({
     ChatMessageStealth,
   },
   props: {
+    address: { type: String, required: true },
+    navigable: Boolean,
     payloadDigest: {
       type: String,
       required: true,
     },
   },
   emits: ['replyDivClick'],
-  data() {
-    return {
-      colors: {
-        border: '4px solid ' + (this.$q.dark.isActive ? 'white' : 'black'),
-        bg: this.$q.dark.isActive
-          ? 'rgba(0, 0, 0, 0.44)'
-          : 'rgba(255, 255, 255, 0.44)',
-      },
-    }
-  },
   setup() {
     const chats = useChatStore()
     const contacts = useContactStore()
 
     return {
-      getMessageByPayloadVuex: chats.getMessageByPayload,
+      chats,
       getContact: contacts.getContact,
     }
   },
   computed: {
     message() {
-      const message = this.getMessageByPayloadVuex(this.payloadDigest)
-      return message || { items: [], senderAddress: undefined, outbound: false }
+      return this.chats.chats[this.address]?.messages.find(
+        message => message.payloadDigest === this.payloadDigest,
+      )
     },
-    replyDigest() {
-      return this.message.senderAddress ? this.payloadDigest : null
+    canNavigate(): boolean {
+      return this.navigable && !!this.message
     },
     items() {
       const sorted: {
@@ -92,27 +92,18 @@ export default defineComponent({
         stealth?: MessageItem
         p2pkh?: MessageItem
       } = {}
-      this.message.items.map(item => (sorted[item.type] = item))
+      this.message?.items.map(item => (sorted[item.type] = item))
       return sorted
     },
     name() {
-      // if senderAddress undefined, assume deleted message
-      const sender = this.message.senderAddress
-      if (!sender) {
-        return 'Message not found'
-      }
-      if (sender === this.$wallet.myAddress?.toCashAddress()) {
-        return 'You'
-      }
-      const contact = this.getContact(sender)
-      if (!contact) {
-        return 'Not Found'
-      }
-      return contact.profile.name
+      if (!this.message) return this.$t('chatMessage.originalUnavailable')
+      if (this.message.outbound) return this.$t('chatMessage.you')
+      return this.getContact(this.address)?.profile.name || this.address
     },
-    // colorize the reply div to match source sender
-    replyOverlay() {
-      return this.message.outbound ? 'message-color-sent' : 'message-color'
+  },
+  methods: {
+    openOriginal() {
+      if (this.canNavigate) this.$emit('replyDivClick', this.payloadDigest)
     },
   },
 })
@@ -120,7 +111,13 @@ export default defineComponent({
 
 <style lang="scss" scoped>
 .reply {
-  background: var(--q-reply-bg);
-  border-left: var(--q-reply-border-left);
+  background: var(--surface);
+  border-left: 3px solid var(--bright);
+}
+[role='button'] {
+  cursor: pointer;
+}
+[role='button']:focus-visible {
+  outline: 2px solid var(--bright);
 }
 </style>

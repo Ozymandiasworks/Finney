@@ -1,0 +1,10 @@
+{
+  "name": "finney-public-contact-reader",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@zxing/library": "0.21.3",
+    "jsqr": "1.4.0",
+    "pngjs": "7.0.0"
+  }
+}

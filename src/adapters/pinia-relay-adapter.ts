@@ -1,10 +1,14 @@
 import { RelayClient } from '../cashweb/relay'
 import { defaultRelayUrl, networkName } from '../utils/constants'
-import { store as levelDbStore } from './level-message-store'
+import { getLevelMessageStore } from './level-message-store'
 import { toRaw, reactive } from 'vue'
 import { Wallet } from 'src/cashweb/wallet'
 import { useContactStore } from 'src/stores/contacts'
 import { useChatStore } from 'src/stores/chats'
+import {
+  desktopPaidSendJournal,
+  restoreProtectedPaidSendInputs,
+} from './desktop-paid-send'
 
 export async function getRelayClient({
   wallet,
@@ -17,19 +21,43 @@ export async function getRelayClient({
   const chats = useChatStore()
 
   const observables = reactive({ connected: false })
+  const paidSendRecords =
+    typeof window === 'undefined' ? undefined : window.paidSendRecords
+  if (paidSendRecords) {
+    try {
+      await restoreProtectedPaidSendInputs(
+        paidSendRecords,
+        wallet,
+        networkName,
+        relayUrl,
+      )
+    } catch {
+      console.error('Unable to restore protected wallet inputs')
+    }
+  }
   const client = new RelayClient(relayUrl, wallet, {
     getPubKey: address => {
       const destPubKey = contacts.getPubKey(address)
       return destPubKey ?? null
     },
     networkName,
-    messageStore: await levelDbStore,
+    messageStore: await getLevelMessageStore(),
+    getPaidSendJournal:
+      paidSendRecords &&
+      (owner =>
+        desktopPaidSendJournal(
+          paidSendRecords,
+          owner,
+          wallet,
+          networkName,
+          relayUrl,
+        )),
   })
   client.events.on('disconnected', () => {
     observables.connected = false
   })
-  client.events.on('error', err => {
-    console.log(err)
+  client.events.on('error', () => {
+    console.error('Relay connection error')
   })
   client.events.on('opened', () => {
     observables.connected = true
@@ -67,7 +95,12 @@ export async function getRelayClient({
       outpoints,
       // transactions,
       previousHash,
+      deliveryPending,
+      submissionUnknown,
+      historyPending,
     }) => {
+      // A payment can fail before its message has a digest or a history row.
+      if (!index) return
       chats.sendMessageLocal({
         address,
         senderAddress,
@@ -76,7 +109,13 @@ export async function getRelayClient({
         outpoints: toRaw(outpoints),
         // transactions,
         previousHash,
-        status: 'error',
+        status: historyPending
+          ? 'history-pending'
+          : deliveryPending
+          ? 'delivery-pending'
+          : submissionUnknown
+          ? 'submission-unknown'
+          : 'send-failed-before-payment',
       })
     },
   )
@@ -104,7 +143,14 @@ export async function getRelayClient({
     },
   )
   client.events.on('receivedMessages', messages => {
-    chats.receiveMessages(messages)
+    void chats.receiveMessages(messages).catch(() => {
+      console.error('Unable to display received messages')
+    })
+  })
+  client.events.on('paidSendRecovered', message => {
+    void chats
+      .receiveMessages([message])
+      .catch(() => console.error('Unable to display recovered send'))
   })
 
   // Received stamp private keys are deterministic and intentionally are not
@@ -112,8 +158,8 @@ export async function getRelayClient({
   // startup so persisted received stamps remain spendable after restart.
   try {
     await client.rehydrateReceivedStampUtxos()
-  } catch (err) {
-    console.error('Unable to rehydrate received stamp UTXOs', err)
+  } catch {
+    console.error('Unable to rehydrate received stamp UTXOs')
   }
 
   return { client, observables }

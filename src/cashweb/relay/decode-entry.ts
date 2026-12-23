@@ -152,6 +152,7 @@ export async function decodeEntry(
 
   if (kind === 'image') {
     const image = entryToImage(entry)
+    if (image === null) return null
     return [
       {
         type: 'image',
@@ -162,6 +163,6 @@ export async function decodeEntry(
     ]
   }
 
-  console.error('Unknown entry Kind', kind)
+  console.error('Unsupported message entry kind')
   return null
 }

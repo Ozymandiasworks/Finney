@@ -1,6 +1,6 @@
 <template>
   <div
-    v-if="status === 'error'"
+    v-if="status === 'send-failed-before-payment'"
     :class="['row', 'items-center', suffixPlacement]"
   >
     <div v-if="outbound" :class="buttonPlacement">
@@ -10,13 +10,33 @@
       />
     </div>
     <div class="col-auto">
-      <q-icon name="error" color="red" />Failed to send
+      <q-icon name="error" color="red" />{{ $t('chatMessage.sendFailed') }}
     </div>
     <div v-if="!outbound" :class="buttonPlacement">
       <chat-message-suffix-buttons
         :status="status"
         @resendClick="$emit('resendClick')"
       />
+    </div>
+  </div>
+  <div
+    v-else-if="
+      status === 'history-pending' ||
+      status === 'delivery-pending' ||
+      status === 'submission-unknown' ||
+      status === 'error'
+    "
+    :class="['row', 'items-center', suffixPlacement]"
+  >
+    <div class="col-auto">
+      <q-icon name="warning" color="orange" />
+      <template v-if="status === 'history-pending'">{{
+        $t('chatMessage.historyPending')
+      }}</template>
+      <template v-else-if="status === 'delivery-pending'">{{
+        $t('chatMessage.deliveryPending')
+      }}</template>
+      <template v-else>{{ $t('chatMessage.submissionUnknown') }}</template>
     </div>
   </div>
   <div v-else :class="['row', 'items-center', suffixPlacement]">
@@ -34,6 +54,9 @@
       {{ stamp }}
       <br />
       {{ amount }}
+      <template v-if="status === 'host-confirmed'">
+        <br />{{ $t('chatMessage.pairedHostReceipt') }}
+      </template>
     </div>
     <!-- Button placement for received mssages -->
     <div v-if="!outbound" :class="buttonPlacement">

@@ -8,3 +8,52 @@
   min-width: 300px;
   max-width: 600px;
 }
+
+.finney-terminal-surface {
+  --bg: #030a06;
+  --surface: #06100b;
+  --green: #77f5a7;
+  --bright: #59fa99;
+  --muted: #88a99c;
+  --line: #234c34;
+  --bubble-in: #07110c;
+  --bubble-out: #081b0f;
+  --bubble-edge: #244f32;
+  color: var(--green);
+  font-family: Consolas, 'Liberation Mono', monospace;
+}
+.body--light .finney-terminal-surface {
+  --bg: #f8faf7;
+  --surface: #f0f4ef;
+  --green: #1a352b;
+  --bright: #176c53;
+  --muted: #46675a;
+  --line: #a3c2b1;
+  --bubble-in: #f2f7f1;
+  --bubble-out: #dff0e4;
+  --bubble-edge: #9abfa7;
+  font-family: 'Segoe UI', Arial, sans-serif;
+}
+.finney-payment-review {
+  width: min(32rem, 94vw);
+  background: var(--surface);
+  color: var(--green);
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.finney-payment-review .q-dialog__message {
+  border-block: 1px solid var(--line);
+  white-space: pre-line;
+  line-height: 1.65;
+}
+.finney-payment-review .q-btn {
+  color: var(--bright) !important;
+}
+.finney-payment-review .q-btn:focus-visible {
+  outline: 2px solid var(--bright);
+}
+@media print {
+  .finney-payment-review {
+    display: none !important;
+  }
+}

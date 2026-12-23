@@ -6,6 +6,7 @@ const {
 } = require('./signal-profile-bundle')
 
 const MAX_REGISTRATION_ID = 16380
+const provisioning = new WeakMap()
 
 function publicProfileKey(identityId) {
   if (typeof identityId !== 'string' || !identityId) {
@@ -16,30 +17,57 @@ function publicProfileKey(identityId) {
 }
 
 async function provisionSignalProfile({ signal, privateState, identityId }) {
+  let active = provisioning.get(privateState)
+  if (!active) {
+    active = new Map()
+    provisioning.set(privateState, active)
+  }
+  let pending = active.get(identityId)
+  if (!pending) {
+    pending = provision({ signal, privateState, identityId }).finally(() => {
+      active.delete(identityId)
+    })
+    active.set(identityId, pending)
+  }
+  return parsePublicBundle(await pending)
+}
+
+async function provision({ signal, privateState, identityId }) {
   const profileKey = publicProfileKey(identityId)
+  const localKey = identityKey(identityId)
   const existing = await privateState.get(profileKey)
+  let localIdentity = await privateState.get(localKey)
   if (existing) {
-    if (typeof existing.bundle !== 'string') {
+    if (typeof existing.bundle !== 'string' || !localIdentity) {
       throw new Error('Invalid stored Signal profile bundle')
     }
-    return parsePublicBundle(Buffer.from(existing.bundle, 'base64'))
+    const serialized = Buffer.from(existing.bundle, 'base64')
+    const bundle = parsePublicBundle(serialized)
+    const identity = signal.PrivateKey.deserialize(Buffer.from(localIdentity.privateKey, 'base64'))
+    if (bundle.registrationId !== localIdentity.registrationId ||
+      !bundle.identityKey.equals(Buffer.from(identity.getPublicKey().serialize()))) {
+      throw new Error('Stored Signal profile does not match its identity')
+    }
+    return serialized
   }
 
-  let localIdentity = await privateState.get(identityKey(identityId))
+  const operations = []
   if (!localIdentity) {
     const identity = signal.PrivateKey.generate()
     localIdentity = {
       privateKey: Buffer.from(identity.serialize()).toString('base64'),
       registrationId: randomInt(1, MAX_REGISTRATION_ID + 1),
     }
-    await privateState.put(identityKey(identityId), localIdentity)
+    operations.push({ type: 'put', key: localKey, value: localIdentity })
   }
 
   const staged = await createStagedSignalStore({
     signal,
     privateState,
     identityId,
+    initialIdentity: localIdentity,
   })
+  let commitStarted = false
   try {
     const identity = await staged.store.getIdentityKey()
     const preKey = signal.PrivateKey.generate()
@@ -96,18 +124,16 @@ async function provisionSignalProfile({ signal, privateState, identityId }) {
       },
     }
     const serialized = serializePublicBundle(bundle)
-    await staged.commit([
-      {
-        type: 'put',
-        key: profileKey,
-        value: {
-          bundle: serialized.toString('base64'),
-        },
-      },
-    ])
-    return bundle
+    operations.push({
+      type: 'put',
+      key: profileKey,
+      value: { bundle: serialized.toString('base64') },
+    })
+    commitStarted = true
+    await staged.commit(operations)
+    return serialized
   } catch (error) {
-    staged.discard()
+    if (!commitStarted) staged.discard()
     throw error
   }
 }

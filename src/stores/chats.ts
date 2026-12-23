@@ -1,10 +1,14 @@
 import assert from 'assert'
 import { defineStore } from 'pinia'
 
-import { defaultStampAmount, displayNetwork } from '../utils/constants'
+import {
+  defaultStampAmount,
+  displayNetwork,
+  STORE_SCHEMA_VERSION,
+} from '../utils/constants'
 import { stampPrice } from '../cashweb/wallet/helpers'
 import { desktopNotify } from '../utils/notifications'
-import { store } from '../adapters/level-message-store'
+import { getLevelMessageStore } from '../adapters/level-message-store'
 import { toDisplayAddress } from '../utils/address'
 import { formatBalance } from '../utils/formatting'
 import { Utxo } from 'src/cashweb/types/utxo'
@@ -18,19 +22,10 @@ import type {
 import type { ReceivedMessageWrapper } from 'src/cashweb/types/user-interface'
 import { useProfileStore } from './my-profile'
 import { useContactStore } from './contacts'
+import { readSettingsRecord } from './settings-record'
 import { mapObjIndexed, pathOr } from 'ramda'
-import { STORE_SCHEMA_VERSION } from 'src/boot/pinia'
 
-export type ChatMessage = {
-  outbound: boolean
-  status: string
-  receivedTime: number
-  serverTime: number
-  items: MessageItem[]
-  outpoints: Utxo[]
-  senderAddress: string
-  payloadDigest: string
-}
+export type ChatMessage = Message & { payloadDigest: string }
 
 type ChatState = {
   address: string
@@ -55,7 +50,7 @@ const defaultContactObject: Omit<ChatState, 'messages' | 'address'> = {
 export interface State {
   activeChatAddr: string | null
   chats: Record<string, ChatState | undefined>
-  messages: Record<string, Message | undefined>
+  messages: Record<string, ChatMessage | undefined>
   lastReceived: number | null
 }
 
@@ -64,6 +59,19 @@ export const defaultChatsState: State = {
   messages: {},
   lastReceived: null,
   activeChatAddr: null,
+}
+
+export function resetChatHistory(chats: State['chats']) {
+  return {
+    chats: Object.fromEntries(
+      Object.entries(chats).map(([address, chat]) => {
+        assert(chat, 'Not possible')
+        return [address, { ...chat, messages: [] }]
+      }),
+    ),
+    messages: {},
+    lastReceived: null,
+  }
 }
 
 export type RestorableState = {
@@ -79,7 +87,7 @@ export async function rehydateChat(chatState: RestorableState): Promise<State> {
   }
 
   const chats: Record<string, ChatState> = {}
-  const messages: Record<string, Message> = {}
+  const messages: Record<string, ChatMessage> = {}
 
   if (chatState.chats) {
     for (const [contactAddress, contact] of Object.entries(chatState.chats)) {
@@ -94,14 +102,14 @@ export async function rehydateChat(chatState: RestorableState): Promise<State> {
         totalUnreadValue: 0,
         totalValue: 0,
         lastReceived: contact.lastReceived,
-        lastRead: contact.lastRead,
+        lastRead: contact.lastRead ?? 0,
         stampAmount: contact.stampAmount,
       }
     }
   }
-  const localStore = await store
+  const localStore = await getLevelMessageStore()
 
-  const messageIterator = await localStore.getIterator()
+  const messageIterator = await localStore.getKeyBoundIterator()
 
   // Todo, this rehydrate stuff is common to receiveMessage
   for await (const messageWrapper of messageIterator) {
@@ -129,7 +137,7 @@ export async function rehydateChat(chatState: RestorableState): Promise<State> {
     messages[index] = message
     assert(chat, 'Missing chat for message')
     chat.messages.push(message)
-    chat.lastReceived = message.serverTime
+    chat.lastReceived = Math.max(chat.lastReceived ?? 0, message.serverTime)
     const messageValue =
       stampPrice(message.outpoints) +
       message.items.reduce((totalValue, entry) => {
@@ -140,20 +148,19 @@ export async function rehydateChat(chatState: RestorableState): Promise<State> {
             return totalValue
         }
       }, 0)
-    if (
-      !newMsg.outbound &&
-      chat.lastRead &&
-      chat.lastRead < message.serverTime
-    ) {
+    if (!newMsg.outbound && chat.lastRead < message.serverTime) {
       chat.totalUnreadValue += messageValue
       chat.totalUnreadMessages += 1
     }
-    chatState.lastReceived = message.serverTime
+    chatState.lastReceived = Math.max(
+      chatState.lastReceived ?? 0,
+      message.serverTime,
+    )
     chat.totalValue += messageValue
   }
 
   // Resort chats
-  for (const contactAddress in chatState.chats) {
+  for (const contactAddress in chats) {
     chats[contactAddress]?.messages.sort(
       (messageA, messageB) => messageA.serverTime - messageB.serverTime,
     )
@@ -294,7 +301,6 @@ export const useChatStore = defineStore('chats', {
     }) {
       const displayAddress = toDisplayAddress(address)
 
-      delete this.messages[payloadDigest]
       const chat = this.chats[displayAddress]
       if (!chat) {
         return
@@ -302,6 +308,10 @@ export const useChatStore = defineStore('chats', {
       const msgIndex = chat.messages.findIndex(
         msg => msg.payloadDigest === payloadDigest,
       )
+      if (msgIndex < 0) {
+        return
+      }
+      delete this.messages[payloadDigest]
       chat.messages.splice(msgIndex, 1)
     },
     readAll(address: string) {
@@ -322,22 +332,6 @@ export const useChatStore = defineStore('chats', {
       }
       chat.totalUnreadMessages = 0
       chat.totalUnreadValue = 0
-    },
-    reset() {
-      this.chats = Object.fromEntries(
-        Object.entries(this.chats).map(([address, chatData]) => {
-          assert(chatData, 'Not possible')
-          return [
-            address,
-            {
-              ...chatData,
-              messages: [],
-            },
-          ]
-        }),
-      )
-      this.messages = {}
-      this.lastReceived = null
     },
     sendMessageLocal({
       address,
@@ -376,6 +370,55 @@ export const useChatStore = defineStore('chats', {
       assert(newMsg.outpoints !== undefined, 'outpoints is not defined')
       assert(newMsg.senderAddress !== undefined, 'senderAddress is not defined')
 
+      if (previousHash && previousHash in this.messages) {
+        if (
+          !Object.prototype.hasOwnProperty.call(this.messages, previousHash)
+        ) {
+          return
+        }
+        const previousMessage = this.messages[previousHash]
+        if (
+          !previousMessage ||
+          !Object.prototype.hasOwnProperty.call(this.chats, displayAddress)
+        ) {
+          return
+        }
+        const addressedChat = this.chats[displayAddress]
+        if (!addressedChat || !Array.isArray(addressedChat.messages)) {
+          return
+        }
+        let matches = 0
+        for (const candidate of Object.values(this.chats)) {
+          if (!candidate || !Array.isArray(candidate.messages)) {
+            return
+          }
+          for (const msg of candidate.messages) {
+            if (
+              !msg ||
+              typeof msg !== 'object' ||
+              typeof msg.payloadDigest !== 'string'
+            ) {
+              return
+            }
+            if (msg.payloadDigest === previousHash) {
+              matches++
+            }
+          }
+        }
+        // Ordinary insertion and rehydration share the same message object
+        // between the global index and the addressed chat's message list.
+        if (
+          matches !== 1 ||
+          !addressedChat.messages.some(
+            msg =>
+              msg === previousMessage && msg.payloadDigest === previousHash,
+          ) ||
+          previousMessage.payloadDigest !== previousHash
+        ) {
+          return
+        }
+      }
+
       const message = { payloadDigest: payloadDigest, ...newMsg }
       if (payloadDigest in this.messages) {
         const existingMessage = this.messages[payloadDigest]
@@ -408,6 +451,9 @@ export const useChatStore = defineStore('chats', {
         const msgIndex = chat.messages.findIndex(
           msg => msg.payloadDigest === previousHash,
         )
+        if (msgIndex < 0) {
+          return
+        }
         chat.messages.splice(msgIndex, 1)
         delete this.messages[payloadDigest]
         return
@@ -454,13 +500,6 @@ export const useChatStore = defineStore('chats', {
         return
       }
 
-      // make sure address is defined, e.g. Forum is undefined
-      if (address) {
-        const contacts = useContactStore()
-        contacts.refresh(address)
-        this.readAll(address)
-      }
-
       const displayAddress = toDisplayAddress(address)
       if (!(displayAddress in this.chats)) {
         this.chats[displayAddress] = {
@@ -470,83 +509,11 @@ export const useChatStore = defineStore('chats', {
         }
       }
       this.activeChatAddr = displayAddress
+      this.readAll(address)
+      void useContactStore().refresh(address)
     },
     async receiveMessages(messageWrappers: ReceivedMessageWrapper[]) {
-      console.log('receiving messages')
-      // Ensure contacts are all setup
-      for (const messageWrapper of messageWrappers) {
-        const {
-          outbound,
-          copartyAddress,
-          copartyPubKey,
-          message: newMsg,
-          stampValue,
-        } = messageWrapper
-        // Check whether contact exists
-        const contacts = useContactStore()
-        if (!contacts.isContact(copartyAddress)) {
-          // Add dummy contact
-
-          contacts.addLoadingContact({
-            address: copartyAddress,
-            pubKey: copartyPubKey,
-          })
-
-          // Load contact
-          await contacts.refresh(copartyAddress)
-        }
-
-        const profileStore = useProfileStore()
-
-        // Ignore messages below acceptance price
-        const acceptancePrice = profileStore.inbox.acceptancePrice ?? 0
-        const lastRead = this.lastRead(copartyAddress)
-
-        const acceptable = stampValue >= acceptancePrice
-        // If not focused (and not outbox message) then notify
-        if (
-          document.hasFocus() ||
-          outbound ||
-          !acceptable ||
-          lastRead > newMsg.serverTime ||
-          // Don't notify or reset active chat if we are bulk loading messages
-          messageWrappers.length !== 1
-        ) {
-          continue
-        }
-
-        const contactStore = useContactStore()
-
-        const contact = contactStore.getContact(copartyAddress)
-        const textItem: TextItem = (newMsg.items.find(
-          item => item.type === 'text',
-        ) as TextItem) ?? { text: '' }
-        const stealthItem: StealthItem = (newMsg.items.find(
-          item => item.type === 'stealth',
-        ) as StealthItem) ?? { amount: 0 }
-        const imageItem: ImageItem = (newMsg.items.find(
-          item => item.type === 'image',
-        ) as ImageItem) ?? { image: '' }
-
-        let body = ''
-        if (stealthItem.amount > 0) {
-          const formatted = formatBalance(stealthItem.amount)
-          body = `[${formatted}] ` + body
-        }
-        if (imageItem.image.length > 0) {
-          body = '[Image] ' + body
-        }
-        body = body + textItem.text
-        if (contact && contact.notify) {
-          desktopNotify(
-            contact.profile.name ?? 'Unknown',
-            body,
-            contact.profile.avatar ?? '',
-            async () => (this.activeChatAddr = copartyAddress),
-          )
-        }
-      }
-
+      const applied: { wrapper: ReceivedMessageWrapper; stored: Message }[] = []
       for (const wrapper of messageWrappers) {
         const {
           copartyAddress,
@@ -575,7 +542,7 @@ export const useChatStore = defineStore('chats', {
           // Mutate the object so that it striggers reactivity
           this.messages[index] = Object.assign(existingMessage, message)
           // We should already have created the chat if we have the message
-          return
+          continue
         }
         // We don't need reactivity here
         this.messages[index] = message
@@ -592,7 +559,7 @@ export const useChatStore = defineStore('chats', {
 
         // TODO: Better indexing
         chat.messages.push(message)
-        chat.lastReceived = message.serverTime
+        chat.lastReceived = Math.max(chat.lastReceived ?? 0, message.serverTime)
         const messageValue =
           stampPrice(message.outpoints) +
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -604,20 +571,80 @@ export const useChatStore = defineStore('chats', {
                 return totalValue
             }
           }, 0)
-        if (
-          displayAddress !== this.activeChatAddr &&
-          chat.lastRead < message.serverTime
-        ) {
+        if (displayAddress === this.activeChatAddr) {
+          chat.lastRead = Math.max(chat.lastRead ?? 0, message.serverTime)
+        } else if (!message.outbound && chat.lastRead < message.serverTime) {
           chat.totalUnreadValue += messageValue
           chat.totalUnreadMessages += 1
         }
-        this.lastReceived = message.serverTime
+        this.lastReceived = Math.max(this.lastReceived ?? 0, message.serverTime)
         chat.totalValue += messageValue
+        const stored = this.messages[index]
+        if (stored) applied.push({ wrapper, stored })
+      }
+
+      for (const { wrapper, stored } of applied) {
+        const {
+          index,
+          outbound,
+          copartyAddress,
+          copartyPubKey,
+          stampValue,
+          message: newMsg,
+        } = wrapper
+        if (this.messages[index] !== stored) continue
+
+        try {
+          const contacts = useContactStore()
+          if (!contacts.isContact(copartyAddress)) {
+            contacts.addLoadingContact({
+              address: copartyAddress,
+              pubKey: copartyPubKey,
+            })
+            await contacts.refresh(copartyAddress)
+          }
+          if (this.messages[index] !== stored) continue
+
+          const acceptancePrice = useProfileStore().inbox.acceptancePrice ?? 0
+          const lastRead = this.lastRead(copartyAddress)
+          if (
+            document.hasFocus() ||
+            outbound ||
+            stampValue < acceptancePrice ||
+            lastRead > newMsg.serverTime ||
+            messageWrappers.length !== 1
+          ) {
+            continue
+          }
+
+          const contact = contacts.getContact(copartyAddress)
+          if (!contact?.notify) continue
+          const text = newMsg.items.find(item => item.type === 'text') as
+            | TextItem
+            | undefined
+          const stealth = newMsg.items.find(item => item.type === 'stealth') as
+            | StealthItem
+            | undefined
+          const image = newMsg.items.find(item => item.type === 'image') as
+            | ImageItem
+            | undefined
+          const amount = stealth?.amount ?? 0
+          const balancePrefix = amount > 0 ? `[${formatBalance(amount)}] ` : ''
+          const imagePrefix = image?.image ? '[Image] ' : ''
+          desktopNotify(
+            contact.profile.name ?? 'Unknown',
+            balancePrefix + imagePrefix + (text?.text ?? ''),
+            contact.profile.avatar ?? '',
+            async () => (this.activeChatAddr = copartyAddress),
+          )
+        } catch {
+          console.error('Unable to prepare incoming message notification')
+        }
       }
     },
   },
   storage: {
-    save(storage, _mutation, state): void {
+    save(storage, state): Promise<void> {
       const chats = {
         activeChatAddr: pathOr(undefined, ['activeChatAddr'], state),
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -631,16 +658,11 @@ export const useChatStore = defineStore('chats', {
         messages: {},
         lastReceived: state.lastReceived ?? 0,
       }
-      storage.put('chats', JSON.stringify(chats))
+      return storage.put('chats', JSON.stringify(chats))
     },
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async restore(storage, metadata): Promise<Partial<State>> {
-      let chats = '{}'
-      try {
-        chats = await storage.get('chats')
-      } catch (err) {
-        //
-      }
+      const chats = (await readSettingsRecord(storage, 'chats')) ?? '{}'
       const deserializedChats = JSON.parse(chats) as RestorableState
 
       const invalidStore =

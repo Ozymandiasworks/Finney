@@ -5,6 +5,7 @@ const path = require('node:path')
 const assert = require('node:assert/strict')
 const { createRequire } = require('node:module')
 const asar = require('asar')
+const { normalizeBuildText } = require('./windows-build-text.cjs')
 
 // The renderer is bundled by Quasar. These are the main process packages
 // that Electron still loads at runtime, including its Windows native modules.
@@ -96,6 +97,11 @@ async function assemble(build, destination, template) {
       fs.lstatSync(file).isFile()
   } })
   const resources = path.join(destination, 'resources')
+  const writeInboxScript = (source, relative) => {
+    const file = path.join(resources, 'inbox', relative)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, normalizeBuildText(fs.readFileSync(source)))
+  }
   for (const file of [
     'local-services/server.js', 'local-services/mailbox-store.js', 'local-services/paid-message-transfer.js',
     'local-services/transfer-message.js', 'local-services/host-reply-review.js',
@@ -103,12 +109,12 @@ async function assemble(build, destination, template) {
     'local-services/prepare-paired-disc.js', 'local-services/read-testnet-funding.js', 'local-services/export-public-contact.js', 'local-services/offline-vm-drive.js',
     'scripts/local-development-token.js', 'src/utils/network-services.js', 'src/utils/testnet-funding.js',
     'src/cashweb/relay/relay_pb.js', 'src/cashweb/signed_payload/payload_pb.js',
-  ]) fs.cpSync(path.join(project, file), path.join(resources, 'inbox', file))
+  ]) writeInboxScript(path.join(project, file), file)
   fs.cpSync(path.join(project, 'src-electron/icons'), path.join(resources, 'icons'), { recursive: true })
   const reader = path.join(project, 'tooling/windows-contact-reader')
-  fs.cpSync(path.join(reader, 'make-iso.ps1'), path.join(resources, 'inbox/local-services/make-iso.ps1'))
+  writeInboxScript(path.join(reader, 'make-iso.ps1'), 'local-services/make-iso.ps1')
   const readerResources = path.join(resources, 'inbox/contact-reader')
-  fs.cpSync(path.join(reader, 'decode.cjs'), path.join(readerResources, 'decode.cjs'))
+  writeInboxScript(path.join(reader, 'decode.cjs'), 'contact-reader/decode.cjs')
   const packages = copyInstalledPackages(project, path.join(resources, 'node_modules')) +
     copyInstalledPackages(reader, path.join(readerResources, 'node_modules'), ['jsqr', 'pngjs', '@zxing/library'])
   const archive = path.join(resources, 'app.asar')

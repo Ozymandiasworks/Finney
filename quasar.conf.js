@@ -15,6 +15,14 @@ module.exports = configure(function (ctx) {
   const localIndexer = process.env.FINNEY_LOCAL_TEST_INDEXER === '1'
   const localPort = process.env.FINNEY_SIMULATED_PORT || ''
   const mailboxPort = process.env.FINNEY_PACKAGED_MAILBOX_PORT || ''
+  const windowsPackage = process.env.FINNEY_WINDOWS_PACKAGE_BUILD === '1'
+  function retainStagedModulePaths(cfg) {
+    if (!windowsPackage) return
+    // Webpack computes module and chunk IDs relative to its staged project.
+    // Following the dependency junction would make those IDs depend on TEMP.
+    cfg.resolve.symlinks = false
+    cfg.resolveLoader.symlinks = false
+  }
   const { relayUrl, registryUrl, chronikUrl } = require('./src/utils/network-services')(testnet, localIndexer, localPort, mailboxPort)
   return {
     htmlVariables: {
@@ -126,6 +134,7 @@ module.exports = configure(function (ctx) {
       },
 
       extendWebpack(cfg) {
+        retainStagedModulePaths(cfg)
         cfg.resolve.modules = [
           path.resolve(__dirname, 'local_modules'),
           ...cfg.resolve.modules,
@@ -257,6 +266,7 @@ module.exports = configure(function (ctx) {
       // More info: https://quasar.dev/quasar-cli/developing-electron-apps/node-integration
 
       extendWebpackMain(cfg) {
+        retainStagedModulePaths(cfg)
         const externals = Array.isArray(cfg.externals)
           ? cfg.externals
           : cfg.externals
@@ -269,7 +279,7 @@ module.exports = configure(function (ctx) {
         cfg.externals = externals
       },
 
-      extendWebpackPreload(cfg) {},
+      extendWebpackPreload: retainStagedModulePaths,
     },
   }
 })

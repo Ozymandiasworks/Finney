@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
+const { normalizeBuildText } = require('./windows-build-text.cjs')
 
 const project = path.resolve(__dirname, '..')
 const buildInputs = [
@@ -31,6 +32,7 @@ function buildWindows(output) {
     FINNEY_TESTNET_BUILD: '1',
     FINNEY_LOCAL_TEST_INDEXER: '0',
     FINNEY_PACKAGED_MAILBOX_PORT: process.env.FINNEY_PACKAGED_MAILBOX_PORT || '32747',
+    FINNEY_WINDOWS_PACKAGE_BUILD: '1',
   }
   delete env.FINNEY_LOCAL_RELAY_TOKEN
   delete env.FINNEY_SIMULATED_PORT
@@ -42,20 +44,21 @@ function buildWindows(output) {
         filter: file => !['node_modules', '.git', '.quasar', 'dist'].includes(path.basename(file)),
       })
     }
-    // The Vue lint plugin reads each SFC block separately. Normalize staged
-    // Vue source so Git's Windows checkout conversion cannot split its EOLs.
-    for (const entry of fs.readdirSync(path.join(source, 'src'), {
+    // Git archives and Windows checkouts can disagree on source text bytes.
+    // Canonicalize compiler inputs and copied vendored text in the scratch tree.
+    for (const entry of fs.readdirSync(source, {
       recursive: true, withFileTypes: true,
     })) {
-      if (!entry.isFile() || !entry.name.endsWith('.vue')) continue
+      if (!entry.isFile()) continue
       const file = path.join(entry.parentPath, entry.name)
-      const contents = fs.readFileSync(file, 'utf8')
-      if (contents.includes('\r')) {
-        fs.writeFileSync(file, contents.replaceAll(/\r+\n|\r/g, '\n'), 'utf8')
-      }
+      const bytes = fs.readFileSync(file)
+      const normalized = normalizeBuildText(bytes)
+      if (normalized !== bytes) fs.writeFileSync(file, normalized)
     }
     fs.symlinkSync(modules, dependencies, 'junction')
     execFileSync(process.execPath, [
+      // Keep Quasar's absolute loader paths under the staged node_modules.
+      '--preserve-symlinks', '--preserve-symlinks-main',
       path.join(dependencies, '@quasar/app-webpack/bin/quasar'),
       'build', '-m', 'electron', '--skip-pkg',
     ], { cwd: source, env, stdio: 'inherit' })

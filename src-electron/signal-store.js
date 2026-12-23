@@ -38,8 +38,8 @@ function usedKyberPreKey(identityId, id) {
   return `prekey-used/${keyPart(identityId)}/${id}`
 }
 
-async function createStagedSignalStore({ signal, privateState, identityId }) {
-  const localIdentity = await privateState.get(identityKey(identityId))
+async function createStagedSignalStore({ signal, privateState, identityId, initialIdentity }) {
+  const localIdentity = initialIdentity ?? await privateState.get(identityKey(identityId))
   if (!localIdentity || !localIdentity.privateKey || !localIdentity.registrationId) {
     throw new Error('Missing private messaging identity')
   }
@@ -54,11 +54,14 @@ async function createStagedSignalStore({ signal, privateState, identityId }) {
   }
 
   async function load(key) {
+    assertActive()
     const operation = pending.get(key)
     if (operation) {
       return operation.type === 'del' ? undefined : operation.value
     }
-    return privateState.get(key)
+    const value = await privateState.get(key)
+    assertActive()
+    return value
   }
 
   function put(key, value) {
@@ -73,10 +76,12 @@ async function createStagedSignalStore({ signal, privateState, identityId }) {
 
   class StagedSignalStore extends signal.IdentityKeyStore {
     async getIdentityKey() {
+      assertActive()
       return signal.PrivateKey.deserialize(decode(localIdentity.privateKey))
     }
 
     async getLocalRegistrationId() {
+      assertActive()
       return localIdentity.registrationId
     }
 
@@ -172,8 +177,16 @@ async function createStagedSignalStore({ signal, privateState, identityId }) {
     store,
     async commit(additionalOperations = []) {
       assertActive()
-      await privateState.batch([...pending.values(), ...additionalOperations])
       finalized = true
+      try {
+        const operations = [...pending.values(), ...additionalOperations]
+        if (new Set(operations.map(operation => operation.key)).size !== operations.length) {
+          throw new Error('Signal state batch has overlapping writes')
+        }
+        await privateState.batch(operations)
+      } finally {
+        pending.clear()
+      }
     },
     discard() {
       assertActive()

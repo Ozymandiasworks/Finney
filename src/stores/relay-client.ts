@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { readSettingsRecord } from './settings-record'
 
 export interface State {
   token: string | null
@@ -12,19 +13,13 @@ export const useRelayClientStore = defineStore('relayClient', {
     },
   },
   storage: {
-    save(storage, _mutation, state): void {
-      storage.put('relayClient', JSON.stringify(state))
+    save(storage, state): Promise<void> {
+      return storage.put('relayClient', JSON.stringify(state))
     },
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async restore(storage): Promise<Partial<State>> {
-      let relayClient = '{}'
-      try {
-        relayClient = await storage.get('relayClient')
-      } catch (err) {
-        //
-      }
-      const deserializedRelayClient = JSON.parse(relayClient) as State
-      return deserializedRelayClient
+      const record = await readSettingsRecord(storage, 'relayClient')
+      return record === undefined ? {} : (JSON.parse(record) as Partial<State>)
     },
   },
 })

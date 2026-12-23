@@ -1,4 +1,6 @@
 import { MessageWrapper } from '../../types/messages'
+export const scopedRelayCursorPrefix = 'receiptCursor:'
+
 export function isRelayServerTime(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
@@ -27,9 +29,20 @@ export class MessageReturnResult
 
 export interface MessageStore {
   getMessage(payloadDigest: string): Promise<MessageWrapper | undefined>
-  saveMessage(message: MessageWrapper): Promise<void>
+  saveMessage(
+    message: MessageWrapper,
+    options?: { advanceCursor?: boolean; sync?: boolean },
+  ): Promise<void>
   deleteMessage(payloadDigest: string): Promise<void>
   mostRecentMessageTime(newLastServerTime?: number): Promise<number>
+  // Stores sharing one database across mailboxes can keep separate cursors.
+  scopedMessageTime?(
+    scope: string,
+    isCurrent: () => boolean,
+    newLastServerTime?: number,
+  ): Promise<number>
   getIterator(): Promise<AsyncIterableIterator<MessageWrapper>>
+  // Stores with access to persisted keys should provide a key-bound reader.
+  getKeyBoundIterator?(): Promise<AsyncIterableIterator<MessageWrapper>>
   clear(): Promise<void>
 }

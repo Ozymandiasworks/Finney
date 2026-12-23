@@ -17,13 +17,25 @@
       <q-space />
       <span class="q-pa-none q-mt-xs text-center">{{ message.topic }}</span>
       <q-card-section class="q-pa-none q-mt-xs text-center">
-        <q-btn flat icon="arrow_drop_up" padding="0" @click="addVotes(1)" />
+        <q-btn
+          flat
+          icon="arrow_drop_up"
+          padding="0"
+          :disable="settingsBlocked"
+          @click="addVotes(1)"
+        />
       </q-card-section>
       <q-card-section class="q-pa-none q-mt-xs text-center"
         >{{ formttedAmount }} XEC</q-card-section
       >
       <q-card-section class="q-pa-none q-mt-xs text-center">
-        <q-btn flat icon="arrow_drop_down" padding="0" @click="addVotes(-1)" />
+        <q-btn
+          flat
+          icon="arrow_drop_down"
+          padding="0"
+          :disable="settingsBlocked"
+          @click="addVotes(-1)"
+        />
       </q-card-section>
       <span class="q-pa-none q-mt-xs text-center">
         {{ timestamp }}
@@ -63,12 +75,19 @@ import { useTopicStore } from 'src/stores/topics'
 export default defineComponent({
   setup(props) {
     const contactStore = useContactStore()
+    const topicStore = useTopicStore()
+    const settingsAdmission = computed(() => topicStore.settingsAdmission)
 
     return {
       timeoutId: null as ReturnType<typeof setTimeout> | null,
       voteAmount: 0,
       getContactProfile: contactStore.getContactProfile,
       haveContact: contactStore.haveContact,
+      settingsBlocked: computed(
+        () =>
+          settingsAdmission.value !== 'valid' &&
+          settingsAdmission.value !== 'missing',
+      ),
       formttedAmount: computed(() => {
         return (props.message.satoshis / 100).toFixed(0)
       }),
@@ -102,6 +121,7 @@ export default defineComponent({
     // FIXME: We shouldn't need to have this as a method, but we need the wallet.
     // Still need to implement a `useWallet` method.
     addVotes(votes: number) {
+      if (this.settingsBlocked) return
       const topicStore = useTopicStore()
       const topic = this.topic
       this.voteAmount += votes
@@ -110,6 +130,10 @@ export default defineComponent({
         clearTimeout(this.timeoutId)
       }
       this.timeoutId = setTimeout(() => {
+        if (this.settingsBlocked) {
+          this.voteAmount = 0
+          return
+        }
         if (this.voteAmount === 0) {
           return
         }

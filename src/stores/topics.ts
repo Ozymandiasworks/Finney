@@ -6,12 +6,20 @@ import { Wallet } from 'src/cashweb/wallet'
 import { displayNetwork, registrys } from '../utils/constants'
 
 import { ForumMessage, ForumMessageEntry } from 'src/cashweb/types/forum'
+import { isPersistedForumMessage } from 'src/stores/forum-record'
+import {
+  InvalidSettingsRowError,
+  readSettingsRecord,
+} from 'src/stores/settings-record'
 
 export type MessageWithReplies = ForumMessage & {
   replies: MessageWithReplies[]
 }
 
 type Topic = string
+
+const owns = (record: object, key: string) =>
+  Object.prototype.hasOwnProperty.call(record, key)
 
 const defaultOffering = 100_000_000
 // How far back should we fetch messages if we have never fetched?
@@ -54,7 +62,7 @@ export type TopicData = {
   offering: number
   messages: MessageWithReplies[]
   topic: string
-  // Last update from Epoch in seconds
+  // Last update in Unix epoch milliseconds.
   lastUpdate?: number
 }
 
@@ -69,7 +77,7 @@ export type ReducedTopicData = {
   // These will be reborn from the messageIndex
   messages: string[]
   topic: string
-  // Last update from Epoch in seconds
+  // Last update in Unix epoch milliseconds.
   lastUpdate?: number
 }
 
@@ -78,10 +86,97 @@ interface ReducedState {
   messageIndex: Record<string, MessageWithReplies | undefined>
 }
 
+function validTopicsRow(value: unknown): value is Partial<ReducedState> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const row = value as Record<string, unknown>
+  if (
+    'messageIndex' in row &&
+    (!row.messageIndex ||
+      typeof row.messageIndex !== 'object' ||
+      Array.isArray(row.messageIndex) ||
+      !Object.entries(row.messageIndex).every(
+        ([digest, message]) =>
+          isPersistedForumMessage(message) && message.payloadDigest === digest,
+      ))
+  )
+    return false
+  if (!('topics' in row)) return true // Supported older root omitted the list.
+  if (!Array.isArray(row.topics)) return false
+  const names = new Set<string>()
+  return row.topics.every(value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+      return false
+    const topic = value as Record<string, unknown>
+    if (
+      typeof topic.topic !== 'string' ||
+      topic.topic.length === 0 ||
+      names.has(topic.topic)
+    )
+      return false
+    names.add(topic.topic)
+    return (
+      typeof topic.threshold === 'number' &&
+      Number.isFinite(topic.threshold) &&
+      typeof topic.offering === 'number' &&
+      Number.isFinite(topic.offering) &&
+      topic.offering > 0 &&
+      Array.isArray(topic.messages) &&
+      topic.messages.every(
+        id =>
+          typeof id === 'string' &&
+          !!row.messageIndex &&
+          owns(row.messageIndex as object, id),
+      ) &&
+      (!('lastUpdate' in topic) ||
+        (typeof topic.lastUpdate === 'number' &&
+          Number.isFinite(topic.lastUpdate)))
+    )
+  })
+}
+
+function hydrateTopics(row: Partial<ReducedState>): State {
+  const messageIndex: State['messageIndex'] = Object.assign(
+    Object.create(null),
+    row.messageIndex ?? {},
+  )
+  const topics: State['topics'] = Object.create(null)
+  for (const topic of defaultTopics) {
+    topics[topic.topic] = { ...topic, messages: [] }
+  }
+  for (const topic of row.topics ?? []) {
+    topics[topic.topic] = {
+      ...topic,
+      messages: topic.messages
+        .filter(id => owns(messageIndex, id))
+        .map(id => messageIndex[id]) as MessageWithReplies[],
+    }
+  }
+  return { messageIndex, topics }
+}
+
+async function restoreTopics(
+  storage: Parameters<typeof readSettingsRecord>[0],
+) {
+  const bytes = await readSettingsRecord(storage, 'topics')
+  if (bytes === undefined) {
+    return {
+      state: hydrateTopics({ topics: [], messageIndex: {} }),
+      admission: 'missing' as const,
+    }
+  }
+  try {
+    const row: unknown = JSON.parse(bytes)
+    if (!validTopicsRow(row)) throw new InvalidSettingsRowError()
+    return { state: hydrateTopics(row), admission: 'valid' as const }
+  } catch {
+    throw new InvalidSettingsRowError()
+  }
+}
+
 export const useTopicStore = defineStore('topics', {
   state: (): State => ({
-    topics: {},
-    messageIndex: {},
+    topics: Object.create(null),
+    messageIndex: Object.create(null),
   }),
   getters: {
     getMessage(state) {
@@ -89,7 +184,9 @@ export const useTopicStore = defineStore('topics', {
         if (!messageDigest) {
           return null
         }
-        return state.messageIndex[messageDigest]
+        return owns(state.messageIndex, messageDigest)
+          ? state.messageIndex[messageDigest]
+          : undefined
       }
     },
     getTopics(state) {
@@ -98,14 +195,20 @@ export const useTopicStore = defineStore('topics', {
   },
   actions: {
     deleteTopic(topic: string) {
+      if (
+        this.settingsAdmission !== 'valid' &&
+        this.settingsAdmission !== 'missing'
+      )
+        return false
       delete this.topics[topic]
+      return true
     },
     ensureTopic(topic: string): TopicData {
       if (!this.topics) {
-        this.topics = {}
+        this.topics = Object.create(null)
       }
 
-      if (!(topic in this.topics)) {
+      if (!owns(this.topics, topic)) {
         this.topics[topic] = {
           threshold: 0,
           messages: [],
@@ -123,17 +226,20 @@ export const useTopicStore = defineStore('topics', {
     setEntries(topic: string, messages: ForumMessage[], until: number) {
       const topicState = this.ensureTopic(topic)
       topicState.lastUpdate = until
-      console.log('settings entries', messages)
 
-      const transformedMessages = messages.map(m => ({ ...m, replies: [] }))
+      const byDigest = new Map<string, MessageWithReplies>()
+      for (const message of messages) {
+        byDigest.set(message.payloadDigest, { ...message, replies: [] })
+      }
+      const transformedMessages = [...byDigest.values()]
 
       const newMessages = transformedMessages.filter(
-        m => !(m.payloadDigest in this.messageIndex),
+        m => !owns(this.messageIndex, m.payloadDigest),
       )
 
       // Update votes for any messages we already had.
-      const oldMessages = transformedMessages.filter(
-        m => m.payloadDigest in this.messageIndex,
+      const oldMessages = transformedMessages.filter(m =>
+        owns(this.messageIndex, m.payloadDigest),
       )
       for (const newOldMessage of oldMessages) {
         const oldMessage = this.messageIndex[newOldMessage.payloadDigest]
@@ -150,7 +256,7 @@ export const useTopicStore = defineStore('topics', {
         if (!message.parentDigest) {
           continue
         }
-        if (!(message.parentDigest in this.messageIndex)) {
+        if (!owns(this.messageIndex, message.parentDigest)) {
           continue
         }
         const replies = this.messageIndex[message.parentDigest]?.replies
@@ -180,16 +286,9 @@ export const useTopicStore = defineStore('topics', {
       topicState.messages.push(...messagesNewToTopic)
     },
     setMessage(topic: string, newMessage: ForumMessage) {
-      console.log('Updating topic message', newMessage.payloadDigest)
-
-      if (newMessage.payloadDigest in this.messageIndex) {
+      if (owns(this.messageIndex, newMessage.payloadDigest)) {
         const oldMessage = this.messageIndex[newMessage.payloadDigest]
         assert(oldMessage, 'Not possible, typescript hole')
-        console.log(
-          'Updating votes for message',
-          newMessage.payloadDigest,
-          newMessage.satoshis / 100,
-        )
         oldMessage.satoshis = newMessage.satoshis
       } else {
         const mesageWithReplies = { ...newMessage, replies: [] }
@@ -207,12 +306,10 @@ export const useTopicStore = defineStore('topics', {
         topicData.messages.push(message)
       }
 
-      console.log('Updated a specific message', newMessage.payloadDigest)
-
       if (!message.parentDigest) {
         return
       }
-      if (!(message.parentDigest in this.messageIndex)) {
+      if (!owns(this.messageIndex, message.parentDigest)) {
         return
       }
       const replies = this.messageIndex[message.parentDigest]?.replies
@@ -232,6 +329,7 @@ export const useTopicStore = defineStore('topics', {
       wallet: Wallet
     }) {
       const topicData = this.ensureTopic(topic)
+      const owner = wallet.stampRestorationBinding
       const registry = new RegistryHandler({
         wallet,
         networkName: displayNetwork,
@@ -241,12 +339,16 @@ export const useTopicStore = defineStore('topics', {
       // through websocket subscriptions on the backend in the future.
       const from = topicData.lastUpdate ?? defaultFetchDuration
       const to = Date.now()
-      console.log('fetching messages', topic, from, to)
+      if (to < from) return
       const entries = await registry.getBroadcastMessages(topic, from, to)
-      if (!entries) {
+      if (
+        !entries ||
+        wallet.stampRestorationBinding !== owner ||
+        this.topics[topic] !== topicData ||
+        (topicData.lastUpdate !== undefined && topicData.lastUpdate > to)
+      ) {
         return
       }
-      console.log('found entries', topic, entries.length)
       this.setEntries(topic, entries, to)
     },
     async putMessage({
@@ -260,6 +362,12 @@ export const useTopicStore = defineStore('topics', {
       topic: string
       parentDigest?: string
     }) {
+      if (
+        this.settingsAdmission !== 'valid' &&
+        this.settingsAdmission !== 'missing'
+      ) {
+        throw new Error('Topic settings are not ready')
+      }
       const topicData = this.ensureTopic(topic)
       const satoshis = topicData.offering
       const registry = new RegistryHandler({
@@ -273,7 +381,9 @@ export const useTopicStore = defineStore('topics', {
         satoshis,
         parentDigest,
       )
-      this.fetchMessage({ topic, payloadDigest, wallet })
+      void this.fetchMessage({ topic, payloadDigest, wallet }).catch(() => {
+        console.error('Unable to refresh the submitted forum message')
+      })
     },
     async fetchMessage({
       wallet,
@@ -284,17 +394,31 @@ export const useTopicStore = defineStore('topics', {
       payloadDigest: string
       topic: string
     }) {
+      if (
+        this.settingsAdmission !== 'valid' &&
+        this.settingsAdmission !== 'missing'
+      )
+        return
+      const topics = this.topics
+      const topicData = owns(topics, topic) ? topics[topic] : undefined
+      if (!topicData) return
+      const owner = wallet.stampRestorationBinding
       const registry = new RegistryHandler({
         wallet,
         networkName: displayNetwork,
         registrys,
       })
-      console.log('fetching message', payloadDigest)
       const message = await registry.getBroadcastMessage(payloadDigest)
-      if (!message) {
-        console.log('could not fetch message', payloadDigest)
+      if (
+        !message ||
+        wallet.stampRestorationBinding !== owner ||
+        (this.settingsAdmission !== 'valid' &&
+          this.settingsAdmission !== 'missing') ||
+        this.topics !== topics ||
+        !owns(this.topics, topic) ||
+        this.topics[topic] !== topicData
+      )
         return
-      }
       this.setMessage(topic, message)
       // Need to refetch so we get the right proxy object
       return this.getMessage(payloadDigest)
@@ -310,18 +434,23 @@ export const useTopicStore = defineStore('topics', {
       satoshis: number
       topic: string
     }) {
+      if (
+        this.settingsAdmission !== 'valid' &&
+        this.settingsAdmission !== 'missing'
+      ) {
+        throw new Error('Topic settings are not ready')
+      }
       const registry = new RegistryHandler({
         wallet,
         networkName: displayNetwork,
         registrys,
       })
-      console.log('voting towards message', payloadDigest, satoshis)
       await registry.addOfferings(payloadDigest, satoshis)
       await this.fetchMessage({ topic, payloadDigest, wallet })
     },
   },
   storage: {
-    save(storage, _mutation, state): void {
+    save(storage, state): Promise<void> {
       const reduceState = (): ReducedState => {
         const topics: ReducedTopicData[] = Object.values(state.topics).map(
           topic => ({
@@ -335,60 +464,11 @@ export const useTopicStore = defineStore('topics', {
         }
       }
       const reducedState = reduceState()
-      storage.put('topics', JSON.stringify(reducedState))
+      return storage.put('topics', JSON.stringify(reducedState))
     },
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async restore(storage): Promise<Partial<State>> {
-      const processSerializedTopics = (
-        deserializedState: Partial<ReducedState>,
-      ): State => {
-        const hydratedState: State = {
-          messageIndex: deserializedState.messageIndex ?? {},
-          // Add default topics
-          topics: Object.fromEntries(
-            defaultTopics.map(topic => {
-              return [topic.topic, topic]
-            }),
-          ),
-        }
-        const messageIndex = hydratedState.messageIndex
-
-        if (!('topics' in deserializedState)) {
-          deserializedState.topics = []
-        }
-        if (!(deserializedState.topics instanceof Array)) {
-          deserializedState.topics = []
-        }
-        assert(deserializedState.topics)
-        // This should work on the old serialized state
-        for (const topic of deserializedState.topics) {
-          const validMessages = topic.messages.filter(
-            payloadDigest => payloadDigest in messageIndex,
-          )
-          hydratedState.topics[topic.topic] = {
-            ...topic,
-            // We know these messages will be defined as they existed in the index
-            messages: validMessages.map(
-              payloadDigest => messageIndex[payloadDigest],
-            ) as MessageWithReplies[],
-          }
-        }
-
-        return hydratedState
-      }
-
-      try {
-        const topics = await storage.get('topics')
-        const deserializedTopics = JSON.parse(topics) as Partial<ReducedState>
-        console.log('loaded topics', deserializedTopics)
-        return processSerializedTopics(deserializedTopics)
-      } catch (err) {
-        console.log('Unable to load topics store', err)
-      }
-      return processSerializedTopics({
-        messageIndex: {},
-        topics: [],
-      })
+      return (await restoreTopics(storage)).state
     },
+    restoreWithAdmission: restoreTopics,
   },
 })

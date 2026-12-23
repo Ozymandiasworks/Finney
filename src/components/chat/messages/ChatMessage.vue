@@ -1,11 +1,16 @@
 <template>
   <div style="width: 100%">
     <!-- Transaction Dialog -->
-    <q-dialog v-model="transactionDialog">
+    <q-dialog v-model="transactionDialog" :transition-duration="0">
       <!-- Switch to outpoints -->
       <transaction-dialog
         :title="$t('transactionDialog.backingTransactions')"
         :outpoints="message.outpoints"
+        :paid-message="
+          message.outbound && message.status === 'confirmed' && payloadDigest
+            ? { digest: payloadDigest, recipient: address }
+            : undefined
+        "
       />
     </q-dialog>
 
@@ -22,8 +27,7 @@
       <q-chat-message
         :sent="message.outbound"
         :size="bubbleSize"
-        :bg-color="bgColor"
-        :text-color="textColor"
+        :name="name"
         v-touch-swipe.touch.right="swipeRight"
       >
         <!-- Wrap a div around the template to keep all items within 1 QChatMessasge -->
@@ -32,6 +36,8 @@
             <chat-message-reply
               v-if="item.type == 'reply'"
               :payload-digest="item.payloadDigest"
+              :address="address"
+              navigable
               @replyDivClick="handleReplyDivClick"
             />
             <chat-message-stealth
@@ -91,6 +97,7 @@ import ChatMessageSuffix from './ChatMessageSuffix.vue'
 import DeleteMessageDialog from '../../dialogs/DeleteMessageDialog.vue'
 import TransactionDialog from '../../dialogs/TransactionDialog.vue'
 import { stampPrice } from '../../../cashweb/wallet/helpers'
+import { SATS_PER_XEC, xecUnit } from 'src/utils/constants'
 import { Message, MessageItem } from 'src/cashweb/types/messages'
 
 // The redemption proof is retained for controlled development diagnostics but
@@ -109,7 +116,7 @@ export default defineComponent({
     TransactionDialog,
     DeleteMessageDialog,
   },
-  emits: ['replyClicked', 'replyDivClick'],
+  emits: ['replyClicked', 'replyDivClick', 'retryText'],
   data() {
     return {
       transactionDialog: false,
@@ -163,6 +170,27 @@ export default defineComponent({
       })
     },
     resend() {
+      if (
+        !this.message.outbound ||
+        this.message.status !== 'send-failed-before-payment'
+      )
+        return
+      const text = this.message.items.find(item => item.type === 'text')
+      if (
+        text?.type === 'text' &&
+        this.message.items.every(
+          item => item.type === 'text' || item.type === 'reply',
+        )
+      ) {
+        const reply = this.message.items.find(item => item.type === 'reply')
+        this.$emit('retryText', {
+          index: this.payloadDigest,
+          text: text.text,
+          replyDigest:
+            reply?.type === 'reply' ? reply.payloadDigest : undefined,
+        })
+        return
+      }
       this.deleteMessage({
         address: this.address,
         payloadDigest: this.payloadDigest,
@@ -247,6 +275,7 @@ export default defineComponent({
     },
     shortTimestamp() {
       switch (this.message.status) {
+        case 'host-confirmed':
         case 'confirmed': {
           const timestamp = this.message.serverTime
           // return moment(timestamp).fromNow(true)
@@ -261,29 +290,19 @@ export default defineComponent({
           })
         }
         case 'pending':
-          return 'sending...'
+          return this.message.outbound
+            ? this.$t('chatMessage.sending')
+            : this.$t('chatMessage.receivedStampPending')
         case 'error':
           return ''
       }
       return 'N/A'
     },
     stampAmount() {
-      if (!this.message || !this.message.outpoints) {
-        return '0 XEC'
-      }
-      const amount = stampPrice(this.message.outpoints)
-      return Number(amount / 100).toFixed(2) + ' XEC'
-    },
-    bgColor() {
-      const isDark = this.$q.dark.isActive
-      if (this.message.outbound) {
-        return isDark ? 'deep-purple' : 'deep-purple-2'
-      } else {
-        return isDark ? 'blue-grey-8' : 'blue-grey-2'
-      }
-    },
-    textColor() {
-      return this.$q.dark.isActive ? 'white' : 'black'
+      const sats = this.message?.outpoints
+        ? stampPrice(this.message.outpoints)
+        : 0
+      return (sats / SATS_PER_XEC).toFixed(2) + ' ' + xecUnit
     },
   },
 })

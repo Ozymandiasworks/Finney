@@ -1,5 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { isRelayServerTime, MessageStore } from './storage'
+import {
+  isRelayServerTime,
+  MessageStore,
+  scopedRelayCursorPrefix,
+} from './storage'
 import { MessageIterator } from './message-iterator'
 import { closeDatabases } from './close-databases'
 import { MessageWrapper } from 'src/cashweb/types/messages'
@@ -132,7 +136,9 @@ export class LevelMessageStore implements MessageStore {
 
   private queueWrite<T>(operation: () => Promise<T>): Promise<T> {
     if (this.closing) {
-      return Promise.reject(new Error('Relay message store is closing or closed'))
+      return Promise.reject(
+        new Error('Relay message store is closing or closed'),
+      )
     }
     const pending = this.pendingWrites.then(() => {
       const opening = this.opening
@@ -211,7 +217,13 @@ export class LevelMessageStore implements MessageStore {
     return this.queueWrite(() => this.ownedDb.del(payloadDigest))
   }
 
-  async saveMessage(messageWrapper: MessageWrapper): Promise<void> {
+  async saveMessage(
+    messageWrapper: MessageWrapper,
+    {
+      advanceCursor = true,
+      sync = false,
+    }: { advanceCursor?: boolean; sync?: boolean } = {},
+  ): Promise<void> {
     const index = messageWrapper.index
     const serverTime = messageWrapper.message.serverTime
     const outbound = messageWrapper.outbound || messageWrapper.message.outbound
@@ -223,7 +235,7 @@ export class LevelMessageStore implements MessageStore {
       const operations: LevelDBBatchOperation[] = [
         { type: 'put', key: index, value },
       ]
-      if (!outbound) {
+      if (!outbound && advanceCursor) {
         const lastServerTime = await this.readLastServerTime()
         if (serverTime > lastServerTime) {
           operations.push({
@@ -233,17 +245,24 @@ export class LevelMessageStore implements MessageStore {
           })
         }
       }
-      await this.ownedDb.batch(operations)
+      if (sync) await this.ownedDb.batch(operations, { sync: true })
+      else await this.ownedDb.batch(operations)
     })
   }
 
   async mostRecentMessageTime(newLastServerTime?: number): Promise<number> {
-    if (newLastServerTime !== undefined && !isRelayServerTime(newLastServerTime)) {
+    if (
+      newLastServerTime !== undefined &&
+      !isRelayServerTime(newLastServerTime)
+    ) {
       throw new Error('Invalid relay cursor time')
     }
     return this.queueWrite(async () => {
       const lastServerTime = await this.readLastServerTime()
-      if (newLastServerTime !== undefined && newLastServerTime > lastServerTime) {
+      if (
+        newLastServerTime !== undefined &&
+        newLastServerTime > lastServerTime
+      ) {
         await this.ownedDb.put(
           metadataKeys.lastServerTime,
           JSON.stringify(newLastServerTime),
@@ -254,10 +273,39 @@ export class LevelMessageStore implements MessageStore {
     })
   }
 
-  private async readLastServerTime(): Promise<number> {
+  async scopedMessageTime(
+    scope: string,
+    isCurrent: () => boolean,
+    newLastServerTime?: number,
+  ): Promise<number> {
+    if (!/^[0-9a-f]{64}$/.test(scope)) {
+      throw new Error('Invalid relay cursor scope')
+    }
+    if (
+      newLastServerTime !== undefined &&
+      !isRelayServerTime(newLastServerTime)
+    ) {
+      throw new Error('Invalid relay cursor time')
+    }
+    const key = scopedRelayCursorPrefix + scope
+    return this.queueWrite(async () => {
+      if (!isCurrent()) throw new Error('Relay cursor context changed')
+      const stored = await this.readLastServerTime(key)
+      if (!isCurrent()) throw new Error('Relay cursor context changed')
+      if (newLastServerTime !== undefined && newLastServerTime > stored) {
+        await this.ownedDb.put(key, JSON.stringify(newLastServerTime))
+        return newLastServerTime
+      }
+      return stored
+    })
+  }
+
+  private async readLastServerTime(
+    key = metadataKeys.lastServerTime,
+  ): Promise<number> {
     let value: string
     try {
-      value = await this.ownedDb.get(metadataKeys.lastServerTime)
+      value = await this.ownedDb.get(key)
     } catch (err: any) {
       if (err?.type === 'NotFoundError') {
         return 0
@@ -338,6 +386,7 @@ export class LevelMessageStore implements MessageStore {
    */
   async clear() {
     return this.queueWrite(async () => {
+      // Messages and all their retrieval cursors are cleared by one provider.
       await this.ownedDb.clear()
       await this.ownedMetadataDb.clear()
       this.schemaVersion = undefined

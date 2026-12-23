@@ -13,6 +13,8 @@ async function createStore(): Promise<LevelMessageStore> {
   return store
 }
 
-export const store = createStore()
-// Observe early failures. Consumers receive the original promise.
-void store.catch(() => undefined)
+let store: Promise<LevelMessageStore> | undefined
+
+export function getLevelMessageStore(): Promise<LevelMessageStore> {
+  return (store ??= createStore())
+}

@@ -1,6 +1,8 @@
 const level = require('level')
 
-const recordVersion = 1
+const legacyRecordVersion = 1
+const recordVersion = 2
+const durableWrite = { sync: true }
 
 function isNotFoundError(error) {
   return error && error.type === 'NotFoundError'
@@ -36,16 +38,16 @@ class PrivateStateStore {
     this.safeStorage = safeStorage
   }
 
-  encrypt(value) {
+  encrypt(key, value) {
     if (value === undefined) {
       throw new Error('Private-state values must be defined')
     }
     return this.safeStorage
-      .encryptString(JSON.stringify({ version: recordVersion, value }))
+      .encryptString(JSON.stringify({ version: recordVersion, key, value }))
       .toString('base64')
   }
 
-  decrypt(value) {
+  decrypt(key, value) {
     let record
     try {
       record = JSON.parse(
@@ -55,7 +57,17 @@ class PrivateStateStore {
       throw new Error('Unable to decrypt private-state record')
     }
 
-    if (!record || record.version !== recordVersion || !('value' in record)) {
+    if (
+      !record ||
+      typeof record !== 'object' ||
+      !Object.prototype.hasOwnProperty.call(record, 'value')
+    ) {
+      throw new Error('Invalid private-state record')
+    }
+    if (
+      record.version !== legacyRecordVersion &&
+      (record.version !== recordVersion || record.key !== key)
+    ) {
       throw new Error('Invalid private-state record')
     }
 
@@ -65,7 +77,7 @@ class PrivateStateStore {
   async get(key) {
     assertKey(key)
     try {
-      return this.decrypt(await this.database.get(key))
+      return this.decrypt(key, await this.database.get(key))
     } catch (error) {
       if (isNotFoundError(error)) {
         return
@@ -80,12 +92,12 @@ class PrivateStateStore {
 
   async put(key, value) {
     assertKey(key)
-    await this.database.put(key, this.encrypt(value))
+    await this.database.put(key, this.encrypt(key, value), durableWrite)
   }
 
   async del(key) {
     assertKey(key)
-    await this.database.del(key)
+    await this.database.del(key, durableWrite)
   }
 
   async batch(operations) {
@@ -98,12 +110,12 @@ class PrivateStateStore {
         return {
           type: 'put',
           key: operation.key,
-          value: this.encrypt(operation.value),
+          value: this.encrypt(operation.key, operation.value),
         }
       }
       throw new Error('Invalid private-state batch operation')
     })
-    await this.database.batch(encryptedOperations)
+    await this.database.batch(encryptedOperations, durableWrite)
   }
 
   async close() {
@@ -113,7 +125,14 @@ class PrivateStateStore {
 
 async function createPrivateStateStore({ location, safeStorage, platform }) {
   assertSafeStorage(safeStorage, platform || process.platform)
-  return new PrivateStateStore(level(location, { valueEncoding: 'utf8' }), safeStorage)
+  // Publish the store only after the provider confirms that opening succeeded.
+  const database = await new Promise((resolve, reject) => {
+    level(location, { valueEncoding: 'utf8' }, (error, opened) => {
+      if (error) reject(error)
+      else resolve(opened)
+    })
+  })
+  return new PrivateStateStore(database, safeStorage)
 }
 
 module.exports = {

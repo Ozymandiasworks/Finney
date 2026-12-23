@@ -11,12 +11,22 @@ import {
   ipcMain,
   safeStorage,
   session,
+  protocol,
+  dialog,
+  utilityProcess,
 } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import Badge from 'electron-windows-badge'
 import { verifyPrivateStateRuntime, verifySignalRuntime } from './signal-runtime'
 import signalIpc from './signal-ipc'
+import paidSendIpc from './paid-send-ipc'
+import privateState from './private-state'
+import testnetUi from './testnet-ui'
+import testnetProfile from './testnet-profile'
+import inboxService from './local-inbox'
+import offlinePairing from './offline-pairing'
+import appDocument from './app-document'
 
 const { registerSignalIpc } = signalIpc
 
@@ -25,11 +35,29 @@ const { registerSignalIpc } = signalIpc
 // sharing IndexedDB/LevelDB/session state. Production/default launches keep the
 // normal Finney userData path.
 const FINNEY_INSTANCE_ID = process.env.FINNEY_INSTANCE_ID || ''
-if (FINNEY_INSTANCE_ID) {
+if (FINNEY_INSTANCE_ID && (
+  FINNEY_INSTANCE_ID.length > 64 ||
+  !/^[A-Za-z0-9]/.test(FINNEY_INSTANCE_ID) ||
+  /[^A-Za-z0-9_-]/.test(FINNEY_INSTANCE_ID)
+)) {
+  throw new Error('Invalid Finney instance ID.')
+}
+const testnetBuild = process.env.FINNEY_TESTNET_BUILD === '1'
+const bundledTestnetUi = testnetBuild && process.env.PROD
+const appUrl = bundledTestnetUi ? testnetUi.entry : process.env.APP_URL
+if (bundledTestnetUi) {
+  protocol.registerSchemesAsPrivileged([{ scheme: testnetUi.scheme, privileges: {
+    standard: true, secure: true, supportFetchAPI: true,
+  } }])
+}
+if (FINNEY_INSTANCE_ID || testnetBuild) {
   const defaultUserData = app.getPath('userData')
-  app.setPath('userData', `${defaultUserData}-${FINNEY_INSTANCE_ID}`)
+  const networkDirectory = testnetBuild ? defaultUserData + '.testnet' : defaultUserData
+  const directory = FINNEY_INSTANCE_ID ? networkDirectory + '-' + FINNEY_INSTANCE_ID : networkDirectory
+  app.setPath('userData', directory)
+  if (testnetBuild) app.setPath('sessionData', directory)
   console.log(
-    `Finney isolated test instance ${FINNEY_INSTANCE_ID}: ${app.getPath('userData')}`,
+    `Finney isolated profile: ${app.getPath('userData')}`,
   )
 }
 
@@ -72,6 +100,102 @@ function getIconPNGPath() {
 let mainWindow
 let tray
 let windowsBadgeUpdater
+let paidSendAccess
+let localInbox
+let readingReply = false
+let driveOperation = Promise.resolve()
+function withDrive(operation) {
+  const result = driveOperation.then(operation)
+  driveOperation = result.catch(() => {})
+  return result
+}
+const packagedMailboxPort = process.env.FINNEY_PACKAGED_MAILBOX_PORT
+function hostReplyContext(settings, profile) {
+  const review = __non_webpack_require__(path.join(process.resourcesPath, 'inbox/local-services/host-reply-review.js'))
+  return { review, settings, profile, chain: review.walletChain((url, options) => session.defaultSession.fetch(url, options)),
+    relay: review.localTransferRelay(Number(packagedMailboxPort)) }
+}
+if (bundledTestnetUi && packagedMailboxPort) {
+  const admitted = appDocument.createAppDocumentAdmission({ getWebContents: () => mainWindow?.webContents, appUrl })
+  ipcMain.on('finney-inbox-access', event => {
+    event.returnValue = admitted(event) ? localInbox?.access() || '' : ''
+  })
+  ipcMain.on('finney-offline-inbox-owner', event => {
+    event.returnValue = admitted(event) && process.env.FINNEY_PAIRED_OFFLINE_HISTORY === '1'
+      ? process.env.FINNEY_PAIRED_WALLET_ADDRESS || '' : ''
+  })
+  ipcMain.on('finney-online-inbox-owner', event => {
+    event.returnValue = admitted(event) && process.env.FINNEY_PAIRED_OFFLINE_HISTORY === '0'
+      ? process.env.FINNEY_PAIRED_WALLET_ADDRESS || '' : ''
+  })
+  if (process.platform === 'win32') ipcMain.handle('finney-manage-vm-drive', (event, owner, peer) => withDrive(async () => {
+    const profile = app.getPath('userData')
+    const settings = offlinePairing.read(profile)
+    const allowed = () => admitted(event) && settings?.FINNEY_PAIRED_OFFLINE_HISTORY === '0' &&
+      settings.FINNEY_PAIRED_CONTACT_FILE === process.env.FINNEY_PAIRED_CONTACT_FILE &&
+      offlinePairing.read(profile)?.FINNEY_PAIRED_CONTACT_FILE === settings.FINNEY_PAIRED_CONTACT_FILE
+    if (!allowed()) throw Error('Open the paired conversation.')
+    const context = hostReplyContext(settings, profile)
+    const { review } = context
+    const select = async (message, buttons, detail = '') => {
+      const answer = await dialog.showMessageBox(mainWindow, { title: 'Offline VM delivery', type: 'question',
+        message, detail, buttons: ['Cancel', ...buttons], cancelId: 0, defaultId: 0, noLink: true })
+      return allowed() ? answer.response - 1 : -1
+    }
+    return review.manageVmDrive({ ...context, owner, peer }, select)
+  }))
+  if (process.platform === 'win32') ipcMain.handle('finney-review-vm-reply', async (event, owner, peer) => {
+    if (!admitted(event) || readingReply) throw Error('Wallet review unavailable')
+    const profile = app.getPath('userData')
+    const settings = offlinePairing.read(profile)
+    if (settings?.FINNEY_PAIRED_OFFLINE_HISTORY !== '0' || settings.FINNEY_PAIRED_WALLET_ADDRESS !== owner ||
+        settings.FINNEY_PAIRED_CONTACT_FILE !== process.env.FINNEY_PAIRED_CONTACT_FILE ||
+        !/^ectest:[a-z0-9]{42}$/.test(peer)) throw Error('Open the paired conversation on the host')
+    const runtime = path.join(process.resourcesPath, 'inbox')
+    const context = hostReplyContext(settings, profile)
+    const { review } = context
+    const { readQr } = __non_webpack_require__(path.join(runtime, 'contact-reader/decode.cjs'))
+    readingReply = true
+    try {
+      await review.checkPair(settings, owner, peer)
+      const text = await review.readVmCode(profile, async names => {
+        const answer = await dialog.showMessageBox(mainWindow, {
+          type: 'question', title: 'Review offline reply', message: 'Which VM is displaying the signed reply code?',
+          detail: 'Finney will read one frame from the selected VM and check the exact fee. The VM stays offline.',
+          buttons: ['Cancel', ...names], cancelId: 0, defaultId: 0, noLink: true,
+        })
+        return admitted(event) ? answer.response - 1 : -1
+      }, readQr)
+      if (!text || !admitted(event)) return null
+      return await review.approvePairedReply({ ...context, owner, peer, text }, async quote => {
+        if (!admitted(event)) return false
+        const answer = await dialog.showMessageBox(mainWindow, {
+          type: 'question', title: 'Review signed reply', message: 'Submit this signed reply to eCash testnet?',
+          detail: 'From: ' + peer + '\nTo: ' + owner + '\n\nStamp: ' + quote.stampTestXec + ' test XEC' +
+            '\nMiner fee: ' + quote.feeTestXec + ' test XEC\nStamp plus fee: ' + quote.totalTestXec +
+            ' test XEC\nTransaction: ' + quote.txid,
+          buttons: ['Cancel', 'Submit to testnet'], cancelId: 0, defaultId: 0, noLink: true,
+        })
+        return answer.response === 1 && admitted(event) && offlinePairing.read(profile)?.FINNEY_PAIRED_CONTACT_FILE === settings.FINNEY_PAIRED_CONTACT_FILE
+      })
+    } finally { readingReply = false }
+  })
+  if (process.platform === 'win32') ipcMain.handle('finney-pair-offline-inbox', async (event, selection) => {
+    if (!admitted(event)) throw Error('Wallet page required')
+    return offlinePairing.choose(app.getPath('userData'), selection, async ({ owner, peer, role, folder }) => {
+      const host = role === 'host'
+      const result = await dialog.showMessageBox(mainWindow, {
+        type: 'question', title: host ? 'Pair with an offline wallet' : 'Pair offline inbox',
+        message: host ? 'Use this wallet as the online host for this contact?' : 'Use this contact for offline paid messages?',
+        detail: 'Your receiving address: ' + owner + '\nPaired contact: ' + peer + '\nInbox folder: ' + folder +
+          (host ? '\n\nOn reopening, this wallet will queue paid messages for this contact and check payments on testnet. This replaces any earlier pairing for this profile.' :
+            '\n\nOn reopening, this wallet will read encrypted messages, payment receipts and funding updates from this folder. This replaces any earlier offline pairing for this profile.'),
+        buttons: ['Cancel', 'Pair inbox'], defaultId: 0, cancelId: 0,
+      })
+      return result.response === 1 && admitted(event)
+    })
+  })
+}
 const nativeIconSmall = nativeImage
   .createFromPath(getIconPNGPath())
   .resize({ width: 16, height: 16 })
@@ -139,17 +263,24 @@ function createWindow() {
     },
   })
 
+  if (paidSendAccess) {
+    const contents = mainWindow.webContents
+    contents.on('did-start-navigation', details => {
+      if (details.isMainFrame && !details.isSameDocument) {
+        paidSendAccess.revoke(contents.mainFrame)
+      }
+    })
+  }
+
   windowsBadgeUpdater = new Badge(mainWindow, {})
 
 
   let forceQuit = false
-  if (process.platform === 'darwin') {
-    app.on('before-quit', function () {
-      forceQuit = true
-    })
-  }
+  app.on('before-quit', function () {
+    forceQuit = true
+  })
 
-  mainWindow.loadURL(process.env.APP_URL)
+  mainWindow.loadURL(appUrl)
 
   mainWindow.on('close', function (event) {
     if (forceQuit) {
@@ -163,14 +294,24 @@ function createWindow() {
     mainWindow = null
   })
 
+  const openExternalNavigation = url => {
+    if (!isSafeExternalHttpUrl(url)) {
+      console.warn('Blocked unsupported external navigation')
+      return
+    }
+    shell.openExternal(url).catch(() => {
+      console.warn('Unable to open external navigation')
+    })
+  }
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openExternalNavigation(url)
+    return { action: 'deny' }
+  })
   mainWindow.webContents.on('will-navigate', (e, url) => {
     if (url !== e.sender.getURL()) {
       e.preventDefault()
-      if (isSafeExternalHttpUrl(url)) {
-        shell.openExternal(url)
-      } else {
-        console.warn('Blocked unsupported external navigation')
-      }
+      openExternalNavigation(url)
     }
   })
 }
@@ -186,25 +327,104 @@ app.on('second-instance', (event, commandLine, workingDirectory) => {
 registerSignalIpc({
   ipcMain,
   getWebContents: () => mainWindow && mainWindow.webContents,
+  appUrl,
 })
 
+if (isSingleInstance && (testnetBuild || process.env.FINNEY_DURABLE_PAID_SEND === '1')) {
+  paidSendAccess = paidSendIpc.registerPaidSendIpc({
+    ipcMain,
+    getWebContents: () => mainWindow && mainWindow.webContents,
+    appUrl,
+    openStore: () => privateState.createPrivateStateStore({
+      location: path.join(app.getPath('userData'), 'paid-send'),
+      safeStorage,
+    }),
+  })
+  let closingPaidSend = false
+  let paidSendClosed = false
+  app.on('before-quit', event => {
+    if (paidSendClosed) return
+    event.preventDefault()
+    if (closingPaidSend) return
+    closingPaidSend = true
+    Promise.all([paidSendAccess.close(), localInbox?.close()]).then(() => {
+      paidSendClosed = true
+      app.quit()
+    }, () => {
+      console.error('Unable to close protected paid-send storage')
+      app.exit(1)
+    })
+  })
+}
+
 app.whenReady().then(async () => {
+  const signalSmoke = process.env.FINNEY_SIGNAL_RUNTIME_SMOKE === '1'
+  let smokeStep = 'Signal library'
   try {
-    if (process.env.FINNEY_SIGNAL_RUNTIME_SMOKE === '1') {
+    if (!isSingleInstance) return
+    if (signalSmoke) {
       await verifySignalRuntime()
+      smokeStep = 'protected message storage'
       await verifyPrivateStateRuntime({
-        location: path.join(app.getPath('temp'), 'finney-private-state-smoke'),
+        tempRoot: app.getPath('temp'),
         safeStorage,
       })
+      console.log('Finney native messaging and storage check passed')
       app.quit()
       return
     }
+    if (bundledTestnetUi && process.platform === 'win32') {
+      try {
+        if (!testnetProfile.prepareTestnetProfile(app, safeStorage)) return
+      } catch {
+        dialog.showErrorBox('Finney Testnet', 'Windows could not verify protected storage for this wallet profile. Close Finney and reopen it under the same Windows account.')
+        app.quit()
+        return
+      }
+    }
     await configurePrivacyTransport()
+    if (bundledTestnetUi) testnetUi.registerTestnetUi(session.defaultSession.protocol, __dirname)
+    if (bundledTestnetUi && packagedMailboxPort) {
+      if (process.platform === 'win32') Object.assign(process.env, offlinePairing.read(app.getPath('userData')))
+      localInbox = inboxService.startLocalInbox({ utilityProcess, profile: app.getPath('userData'),
+        resources: process.resourcesPath, port: packagedMailboxPort,
+        onLost: () => { mainWindow?.destroy(); app.quit() } })
+      try { await localInbox.ready } catch {
+        dialog.showErrorBox('Finney Testnet', 'Finney could not open its local inbox. Check whether another wallet is using the local inbox ports, then reopen Finney.')
+        app.quit()
+        return
+      }
+      if (process.platform === 'win32' && process.env.FINNEY_PAIRED_OFFLINE_HISTORY === '0') {
+        const profile = app.getPath('userData')
+        let busy = false
+        async function checkReceipts() {
+          if (busy || readingReply) return
+          busy = true
+          try {
+            const settings = offlinePairing.read(profile)
+            if (settings?.FINNEY_PAIRED_OFFLINE_HISTORY === '0' && settings.FINNEY_PAIRED_CONTACT_FILE === process.env.FINNEY_PAIRED_CONTACT_FILE) {
+              const context = hostReplyContext(settings, profile)
+              await context.review.collectPendingReplies(context)
+              await context.review.prepareWalletDeliveries(context)
+              await withDrive(() => context.review.deliverToConnectedVm(context))
+            }
+          } catch { console.warn('Finney could not finish checking receipts and preparing offline deliveries.') }
+          finally { busy = false }
+        }
+        void checkReceipts()
+        const timer = setInterval(checkReceipts, 30000)
+        timer.unref()
+        app.once('before-quit', () => clearInterval(timer))
+      }
+    }
     createWindow()
-  } catch (err) {
-    // Fail closed. Starting without the requested privacy transport would
-    // violate Finney's transport assumptions.
-    console.error('Unable to configure Finney Tor transport:', err)
+  } catch (error) {
+    if (signalSmoke) {
+      console.error('Finney runtime check failed in ' + smokeStep + ': ' + error.message)
+      app.exit(1)
+      return
+    }
+    console.error('Unable to initialize Finney desktop')
     app.quit()
   }
 })

@@ -23,25 +23,21 @@
         </q-card-section>
       </q-card-section>
       <q-card-section class="q-ma-none q-pa-none col" vertical>
-        <template
-          v-for="(entry, index) in message.entries.filter(
-            entry => entry.kind === 'post',
-          )"
-          :key="index"
-        >
+        <template v-for="({ entry, url }, index) in postEntries" :key="index">
           <q-card-section
             horizontal
             class="q-ma-none q-pa-sm col-grow text-bold"
           >
-            <q-icon name="link" v-if="entry.url" class="text-h6 q-pa-xs" />
+            <q-icon name="link" v-if="url" class="text-h6 q-pa-xs" />
             <a
-              :href="entry.url"
+              :href="url"
               target="_blank"
-              v-if="entry.url"
+              rel="noopener noreferrer"
+              v-if="url"
               class="text-h6 text-bold q-mr-md post-title"
               >{{ entry.title || 'untitled' }}</a
             >
-            <span v-if="!entry.url" class="text-h6 text-bold q-mr-md">
+            <span v-if="!url" class="text-h6 text-bold q-mr-md">
               {{ entry.title || 'untitled' }}
             </span>
             <q-space />
@@ -113,6 +109,7 @@ import type { PropType } from 'vue'
 import { storeToRefs } from 'pinia'
 
 import { renderMarkdown } from '../../utils/markdown'
+import { externalHttpUrl } from '../../utils/external-link'
 
 import AMessageReplies from './ForumMessageReplies.vue'
 
@@ -211,6 +208,11 @@ export default defineComponent({
     },
   },
   computed: {
+    postEntries() {
+      return this.message.entries
+        .filter(entry => entry.kind === 'post')
+        .map(entry => ({ entry, url: externalHttpUrl(entry.url) }))
+    },
     timestamp() {
       if (!this.message) {
         return ''

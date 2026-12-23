@@ -8,6 +8,40 @@ export default {
       'Finney est une messagerie eCash expérimentale axée sur la confidentialité, dérivée du projet Stamp original.',
   },
   chatInput: {
+    send: 'Envoyer le message',
+    reviewPaidMessage: 'Vérifier le message payant',
+    paymentDetails:
+      'Destinataire : {recipient}\nTimbre : {stamp}\nFrais de minage : {fee}\nTotal : {total}',
+    confirmSend: 'Envoyer',
+    reviewOfflineFee: 'Vérifier les frais hors ligne',
+    reviewVmReply: 'Vérifier la réponse signée de la VM',
+    manageVmDrive: 'Livraison à la VM hors ligne',
+    vmConnected: 'Le disque de livraison est disponible dans la VM hors ligne.',
+    vmRestored: 'Disque d’origine restauré. Livraison hors ligne arrêtée.',
+    vmDriveUnavailable:
+      'Impossible de mettre à jour le lecteur de la VM. Vérifiez la VM et son disque.',
+    vmReplySubmitted:
+      'Le réseau de test a accepté la transaction {txid}. Finney vérifiera sa confirmation lorsque ce portefeuille est ouvert.',
+    vmReplyConfirmed: 'Le réseau de test a confirmé la transaction {txid}.',
+    vmReplySubmissionUnknown:
+      'Le paiement de la réponse a peut-être atteint le réseau de test. Finney a enregistré la transaction {txid} et vérifiera sa confirmation tant que ce portefeuille sera ouvert. Vous pouvez fermer cette fenêtre.',
+    vmReplyUnavailable:
+      'Vérifiez le contact associé, le code signé dans la VM hors ligne et la connexion de l’hôte au réseau de test.',
+    offlineFeeDetails:
+      'Timbre de {stamp} pour {recipient}. Frais de minage : {fee}. Total : {total}.',
+    offlineFeeNote:
+      'Fermer conserve votre brouillon. L’hôte vérifiera encore les entrées sélectionnées et les frais avant l’envoi.',
+    showHostReviewCode: 'Afficher le code signé',
+    hostReviewCode: 'Paiement signé à vérifier sur l’hôte',
+    hostReviewNote:
+      'Le code contient le paiement signé. Toute personne qui le lit peut soumettre cette transaction.',
+    offlineFeeUnavailable:
+      'Utilisez le dernier disque de fonds du portefeuille jumelé, puis vérifiez les frais de nouveau.',
+    reviewTransaction: 'Identifiant de transaction {id}',
+    insufficientFunds:
+      'Votre solde disponible doit couvrir le timbre et les frais de transaction.',
+    preparationFailed:
+      'Finney n’a pas pu préparer ce paiement. Votre brouillon est toujours là.',
     giveLotusSecretly: 'Donner des XEC discrètement',
     attachImage: 'Attacher une image',
     placeHolder: 'Ecrire un message...',
@@ -20,7 +54,19 @@ export default {
     directMessages: 'Messages privés',
   },
   chatMessage: {
+    openNavigation: 'Ouvrir la navigation',
+    contactDetails: 'Détails du contact',
+    openOriginal: 'Aller au message d’origine',
+    originalUnavailable: 'Message d’origine indisponible',
+    you: 'Vous',
+    sending: 'Envoi en cours…',
+    receivedStampPending: 'Reçu · en attente de confirmation du timbre',
+    pairedHostReceipt: 'Paiement vérifié par l’hôte associé',
     noPayloadFound: 'Impossible de trouver les données pour ce message',
+    sendFailed: 'Échec de l’envoi',
+    historyPending: 'Message livré, historique en attente',
+    deliveryPending: 'Paiement effectué, livraison en attente',
+    submissionUnknown: 'Statut de l’envoi non confirmé',
   },
   chatRightDrawer: {
     stampPrice: 'Prix du timbre',
@@ -42,6 +88,8 @@ export default {
     captionPlaceholder: 'Entrez le texte...',
     sendBtnLabel: 'Envoyer',
     cancelBtnLabel: 'Annuler',
+    imageLimit: 'Choisissez une image de {maxSize} Mio ou moins',
+    imageReadFailed: 'Impossible de lire l’image',
   },
   topicDrawer: {
     offering: 'Offre:',
@@ -87,6 +135,16 @@ export default {
     importAccount: 'Importer un compte',
   },
   newContactDialog: {
+    openFile: 'Ouvrir un fichier de contact Finney',
+    invalidFile: 'Finney n’a pas pu vérifier ce fichier de contact.',
+    pairOfflineInbox: 'Associer la boîte de réception hors ligne à ce contact',
+    pairAsHost: 'Associer ce portefeuille comme hôte en ligne',
+    hostPairSaved:
+      'Association enregistrée. Rouvrez ce portefeuille pour préparer les messages payants pour le contact hors ligne.',
+    pairSaved:
+      'Boîte de réception enregistrée. Rouvrez le portefeuille pour recevoir les messages.',
+    pairError:
+      'Finney n’a pas pu enregistrer cette boîte de réception hors ligne.',
     newContact: 'Nouveau contact',
     enterBitcoinCashAddress: 'Entrez une adresse XEC...',
     notFound: 'Non trouvé',
@@ -112,6 +170,32 @@ export default {
     showSeed: 'Montrer la phrase de passe',
   },
   receiveBitcoinDialog: {
+    receive: 'Recevoir des XEC',
+    testnet: 'Réseau de test eCash',
+    mainnet: 'Réseau principal eCash',
+    address: 'Adresse de réception',
+    copy: 'Copier l’adresse',
+    copyFailed:
+      'Échec de la copie. Sélectionnez et copiez l’adresse manuellement.',
+    unavailable: 'L’adresse de réception de ce portefeuille est indisponible.',
+    savedBalance: 'Solde enregistré · en attente de mise à jour par le réseau',
+    pairedFunds: 'Fonds non dépensés observés par l’hôte au bloc {height}',
+    pairedBreakdown:
+      'Adresse de réception {receiving} · monnaie rendue {change} · timbres reçus {stamps} XEC de test',
+    pairedCoverage:
+      '{count} sorties non dépensées du portefeuille sur l’adresse de réception et {transfers} paiements jumelés. Observation du {time}.',
+    offlineSpendable:
+      'Le solde actuellement disponible nécessite une vérification en ligne.',
+    pairedUnavailable:
+      'Les fonds jumelés seront disponibles après vérification du relevé et de l’historique du portefeuille.',
+    addressFunds: 'Adresse de réception uniquement',
+    fundingFile: 'Vérifier un relevé du réseau de test pour cette adresse',
+    fundingError:
+      'Impossible de vérifier ce fichier pour cette adresse de réception.',
+    fundingContext:
+      'Sorties signalées par l’hôte au bloc {height} le {time} : {count}.',
+    fundingFreshness:
+      'Vérifiez de nouveau sur l’hôte avant de payer. Une sortie peut avoir été dépensée depuis ce relevé.',
     walletStatus: 'Etat du wallet',
     addressCopied: 'Adresse copiée dans le presse papier',
   },
@@ -174,6 +258,13 @@ export default {
   },
 
   profileDialog: {
+    shareContact: 'Partager le contact public',
+    publicContact: 'Contact public de messagerie',
+    saveContact: 'Enregistrer le contact',
+    contactFileOnly:
+      'Enregistrez ce contact dans un fichier. Son profil est trop volumineux pour un seul code QR.',
+    shareFailed: 'Finney n’a pas pu vérifier votre contact publié.',
+    saveFailed: 'Finney n’a pas pu enregistrer le fichier de contact.',
     cancel: 'Annuler',
     update: 'Mettre à jour',
     avatarTooLarge:
@@ -196,10 +287,16 @@ export default {
   },
   transactionDialog: {
     backingTransactions: 'Transactions',
+    showDeliveryCode: 'Afficher le code de livraison chiffré',
+    encryptedDeliveryCode: 'Message chiffré et timbre payé',
+    deliveryUnavailable: 'Aucun code de livraison vérifié pour ce message.',
+    deliveryTooLong: 'Ce message chiffré est trop long pour un seul code.',
     txId: 'Transaction ID',
     txType: 'Type',
     txAddress: 'Adresse',
     txAmount: 'Montant',
   },
   close: 'Fermer',
+  invalidXecAmount:
+    'Saisissez un montant en XEC avec deux décimales au maximum',
 }

@@ -8,6 +8,45 @@ export default {
       'Finney is an experimental privacy-focused eCash cryptomessenger derived from the original Stamp project.',
   },
   chatInput: {
+    send: 'Send message',
+    reviewPaidMessage: 'Review paid message',
+    paymentDetails:
+      'Recipient: {recipient}\nStamp: {stamp}\nMiner fee: {fee}\nTotal: {total}',
+    confirmSend: 'Send',
+    reviewOfflineFee: 'Review offline fee',
+    reviewVmReply: 'Review signed reply from VM',
+    manageVmDrive: 'Offline VM delivery',
+    vmConnected: 'Delivery disc is available in the offline VM.',
+    vmRestored: 'Original optical disc restored. Offline delivery stopped.',
+    vmDriveUnavailable:
+      'Could not update the offline VM drive. Check the VM and its optical medium.',
+    vmReplySubmitted:
+      'Testnet accepted transaction {txid}. Finney will check for confirmation while this wallet is open.',
+    vmReplyConfirmed: 'Testnet confirmed transaction {txid}.',
+    vmReplySubmissionUnknown:
+      'The reply payment may have reached testnet. Finney saved transaction {txid} and will check for confirmation while this wallet is open. You can close this dialog.',
+    vmReplyUnavailable:
+      'Unable to verify the reply. Check the paired conversation, the signed code in the offline VM, and the host testnet connection.',
+    offlineFeeDetails:
+      'Stamp: {stamp} for {recipient}. Miner fee: {fee}. Total: {total}.',
+    offlineFeeNote:
+      'Closing keeps your draft. The host will check the selected inputs and fee again before submission.',
+    showHostReviewCode: 'Show signed code',
+    pendingSignedPayments: 'Pending signed payments',
+    noPendingPayments:
+      'No signed payments are awaiting confirmation for this contact.',
+    pendingUnavailable: 'Unable to load pending payments.',
+    pendingPaymentOption: 'Fee {fee} {unit} · {id}',
+    hostReviewCode: 'Signed payment for host review',
+    hostReviewNote:
+      'Showing the code saves this payment and reserves its inputs. Anyone who reads it can submit that transaction.',
+    offlineFeeUnavailable:
+      'Use the latest funding disc for this paired wallet, then review the fee again.',
+    reviewTransaction: 'Transaction ID {id}',
+    insufficientFunds:
+      'Your spendable balance must cover both the stamp and the miner fee.',
+    preparationFailed:
+      'Finney could not prepare this payment. Your draft is still here.',
     giveLotusSecretly: 'Give XEC Secretly',
     attachImage: 'Attach Image',
     placeHolder: 'Write a message...',
@@ -20,7 +59,19 @@ export default {
     directMessages: 'Direct Messages',
   },
   chatMessage: {
+    openNavigation: 'Open navigation',
+    contactDetails: 'Contact details',
+    openOriginal: 'Go to original message',
+    originalUnavailable: 'Original message unavailable',
+    you: 'You',
+    sending: 'Sending…',
+    receivedStampPending: 'Received · stamp confirmation pending',
+    pairedHostReceipt: 'Payment verified by paired host',
     noPayloadFound: 'Unable to find message payload',
+    sendFailed: 'Failed to send',
+    historyPending: 'Delivered, history pending',
+    deliveryPending: 'Paid, delivery pending',
+    submissionUnknown: 'Send status unconfirmed',
   },
   chatRightDrawer: {
     stampPrice: 'Stamp Price',
@@ -42,6 +93,8 @@ export default {
     captionPlaceholder: 'Enter the memo...',
     sendBtnLabel: 'Send',
     cancelBtnLabel: 'Cancel',
+    imageLimit: 'Choose an image no larger than {maxSize} MiB',
+    imageReadFailed: 'Unable to read the image',
   },
   setup: {
     loginOrSignUp: 'Login/Sign Up',
@@ -82,6 +135,15 @@ export default {
     importAccount: 'Import Account',
   },
   newContactDialog: {
+    openFile: 'Open Finney contact file',
+    pairedContact: 'Contact from your paired wallet',
+    pairOfflineInbox: 'Pair offline inbox with this contact',
+    pairAsHost: 'Pair as the online host',
+    hostPairSaved:
+      'Host pairing saved. Reopen this wallet to queue paid messages for the offline contact.',
+    pairSaved: 'Offline inbox saved. Reopen this wallet to start receiving.',
+    pairError: 'Finney could not save this offline inbox.',
+    invalidFile: 'Finney could not verify this contact file.',
     newContact: 'New Contact',
     enterBitcoinCashAddress: 'Enter eCash address...',
     notFound: 'Not Found',
@@ -110,6 +172,29 @@ export default {
     showSeed: 'Show Seed',
   },
   receiveBitcoinDialog: {
+    receive: 'Receive XEC',
+    testnet: 'eCash testnet',
+    mainnet: 'eCash mainnet',
+    address: 'Receiving address',
+    copy: 'Copy address',
+    copyFailed: 'Copy failed. Select and copy the address manually.',
+    unavailable: 'The receiving address is unavailable for this wallet.',
+    savedBalance: 'Saved balance · awaiting a network update',
+    pairedFunds: 'Host-observed unspent funds at block {height}',
+    pairedBreakdown:
+      'Receiving address {receiving} · change {change} · received stamps {stamps} test XEC',
+    pairedCoverage:
+      '{count} owned unspent outputs across the receiving address and {transfers} paired payments. Observed {time}.',
+    offlineSpendable: 'Current spendable balance requires an online check.',
+    pairedUnavailable:
+      'Paired funds are unavailable until the observation and wallet history can be verified.',
+    addressFunds: 'Receiving address only',
+    fundingFile: 'Review a testnet funding snapshot for this address',
+    fundingError: 'This file could not be verified for this receiving address.',
+    fundingContext:
+      '{count} outputs reported by the host at block {height} on {time}.',
+    fundingFreshness:
+      'Check again on the host before spending. An output may have been spent since this snapshot.',
     walletStatus: 'Wallet Status',
     close: 'Close',
     addressCopied: 'Address copied to clipboard',
@@ -172,6 +257,13 @@ export default {
     close: 'Close',
   },
   profileDialog: {
+    shareContact: 'Share public contact',
+    publicContact: 'Public messaging contact',
+    saveContact: 'Save contact file',
+    contactFileOnly:
+      'Save this contact as a file. Its profile is too large for one QR code.',
+    shareFailed: 'Finney could not verify your published contact.',
+    saveFailed: 'Finney could not save the contact file.',
     cancel: 'Cancel',
     update: 'Update',
     avatarTooLarge: 'Profile avatar is too large, select a smaller image.',
@@ -194,10 +286,16 @@ export default {
   },
   transactionDialog: {
     backingTransactions: 'Backing Transactions',
+    showDeliveryCode: 'Show encrypted delivery code',
+    encryptedDeliveryCode: 'Encrypted message and paid stamp',
+    deliveryUnavailable:
+      'A verified delivery code is unavailable for this message.',
+    deliveryTooLong: 'This encrypted message is too large for one code.',
     txId: 'Transaction ID',
     txType: 'Type',
     txAddress: 'Address',
     txAmount: 'Amount',
   },
   close: 'Close',
+  invalidXecAmount: 'Enter an XEC amount with up to two decimal places',
 }

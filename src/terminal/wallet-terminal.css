@@ -1,0 +1,178 @@
+.finney-legacy-open,
+.finney-legacy-terminal button {
+  color: #91ffbd;
+  background: #0e2218;
+  border: 1px solid #43885e;
+  border-radius: 4px;
+  cursor: pointer;
+  padding: 0.65rem 0.9rem;
+  font: 600 0.87rem ui-monospace, Consolas, monospace;
+}
+
+.finney-legacy-open {
+  position: fixed;
+  z-index: 1000;
+  right: 2rem;
+  bottom: 4.25rem;
+}
+
+.finney-legacy-open:focus-visible,
+.finney-legacy-terminal :focus-visible {
+  outline: 2px solid #9dffbf;
+  outline-offset: 3px;
+}
+
+.finney-legacy-terminal {
+  border: 1px solid #43885e;
+  width: min(930px, 95vw);
+  max-height: 92vh;
+  color: #d0eadd;
+  background: #09130e;
+  padding: 0;
+  font: 14px / 1.55 ui-monospace, Consolas, monospace;
+}
+
+.finney-legacy-terminal::backdrop {
+  background: rgb(0 8 4 / 80%);
+}
+
+.finney-legacy-terminal header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.85rem 1.3rem;
+  border-bottom: 1px solid #234b35;
+}
+
+.finney-legacy-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.finney-legacy-terminal button.finney-terminal-compose {
+  background: #193624;
+  border-color: #64b982;
+}
+
+.finney-legacy-terminal button:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.finney-legacy-terminal h1 {
+  color: #91ffbd;
+  font-size: 1.25rem;
+  margin: 0;
+  line-height: 1.3;
+}
+
+.finney-legacy-status,
+.finney-legacy-terminal main {
+  margin: 1rem 1.3rem;
+}
+.finney-legacy-status {
+  color: #b4cebf;
+}
+
+.finney-legacy-terminal dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem 1.3rem;
+  padding: 1rem;
+  border: 1px solid #234b35;
+  margin: 0 0 1rem;
+}
+
+.finney-legacy-terminal dt {
+  color: #b4cebf;
+  font-size: 0.86rem;
+}
+.finney-legacy-terminal dd {
+  color: #b3ffcf;
+  margin: 0.18rem 0 0;
+  overflow-wrap: anywhere;
+}
+.finney-legacy-terminal section {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.finney-legacy-terminal article {
+  justify-self: start;
+  max-width: 92%;
+  width: fit-content;
+  padding: 0.75rem 1rem;
+  border: 1px solid #234b35;
+  border-radius: 5px;
+  background: #0c1b14;
+  overflow-wrap: anywhere;
+}
+
+.finney-legacy-terminal article.outbound {
+  justify-self: end;
+}
+.finney-legacy-terminal article p {
+  margin: 0.4rem 0;
+  white-space: pre-wrap;
+}
+.finney-legacy-terminal article strong {
+  color: #91ffbd;
+}
+.finney-legacy-terminal article small {
+  color: #b4cebf;
+}
+.finney-legacy-terminal summary {
+  cursor: pointer;
+  color: #b4cebf;
+}
+.finney-legacy-terminal blockquote {
+  margin: 0.6rem 0;
+  padding-left: 0.8rem;
+  border-left: 2px solid #43885e;
+}
+.finney-legacy-terminal button.finney-legacy-reply {
+  display: block;
+  margin-top: 0.7rem;
+  padding: 0.28rem 0.65rem;
+}
+.finney-legacy-notice {
+  margin: 0.75rem 1.3rem;
+  color: #ffb0a7;
+}
+.finney-legacy-receipt-limit {
+  color: #ffb0a7;
+}
+
+.finney-terminal-wallet-handoff {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  padding: 0.4rem 0.9rem;
+  background: #0c1b14;
+  color: #d0eadd;
+  border-bottom: 1px solid #234b35;
+  font: 13px / 1.5 ui-monospace, Consolas, monospace;
+}
+
+.finney-terminal-wallet-handoff button {
+  color: #b3ffcf;
+  background: #0e2218;
+  border: 1px solid #43885e;
+  border-radius: 4px;
+  padding: 0.3rem 0.65rem;
+  cursor: pointer;
+}
+
+@media (max-width: 680px) {
+  .finney-legacy-terminal dl {
+    grid-template-columns: 1fr;
+  }
+  .finney-legacy-open {
+    right: 0.75rem;
+  }
+}

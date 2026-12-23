@@ -28,18 +28,23 @@
       </template>
     </q-input>
 
-    <q-linear-progress
-      show-value
-      stripe
-      rounded
-      size="20px"
-      :value="percentageBalance"
-      color="warning"
-      class="q-mt-sm"
-    />
-    <span class="row q-mx-sm q-px-none"
-      >Current: {{ formatBalance }}, Need: {{ formatRecommended }}</span
-    >
+    <div v-if="testnet && !$indexer.connected" class="row q-mx-sm">
+      {{ $t('receiveBitcoinDialog.savedBalance') }} · {{ formatBalance }}
+    </div>
+    <template v-else>
+      <q-linear-progress
+        show-value
+        stripe
+        rounded
+        size="20px"
+        :value="percentageBalance"
+        color="warning"
+        class="q-mt-sm"
+      />
+      <span class="row q-mx-sm q-px-none"
+        >Current: {{ formatBalance }}, Need: {{ formatRecommended }}</span
+      >
+    </template>
   </div>
 </template>
 
@@ -48,7 +53,7 @@ import { defineComponent, computed } from 'vue'
 import QrcodeVue from 'qrcode.vue'
 import { copyToClipboard } from 'quasar'
 
-import { recomendedBalance } from '../../utils/constants'
+import { networkName, recomendedBalance } from '../../utils/constants'
 import { addressCopiedNotify } from '../../utils/notifications'
 import { formatBalance } from '../../utils/formatting'
 import { toAPIAddress, toDisplayAddress } from '../../utils/address'
@@ -62,6 +67,7 @@ export default defineComponent({
     const walletStore = useWalletStore()
 
     return {
+      testnet: networkName === 'testnet',
       balance: computed(() => walletStore.balance),
     }
   },

@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { readSettingsRecord } from './settings-record'
 
 export interface State {
   profile: {
@@ -20,19 +21,13 @@ export const useProfileStore = defineStore('myProfile', {
     },
   },
   storage: {
-    save(storage, _mutation, state): void {
-      storage.put('myProfile', JSON.stringify(state))
+    save(storage, state): Promise<void> {
+      return storage.put('myProfile', JSON.stringify(state))
     },
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async restore(storage): Promise<Partial<State>> {
-      let myProfile = '{}'
-      try {
-        myProfile = await storage.get('myProfile')
-      } catch (err) {
-        //
-      }
-      const deserializedProfile = JSON.parse(myProfile) as State
-      return deserializedProfile
+      const record = await readSettingsRecord(storage, 'myProfile')
+      return record === undefined ? {} : (JSON.parse(record) as Partial<State>)
     },
   },
 })

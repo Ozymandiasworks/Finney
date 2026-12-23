@@ -4,6 +4,8 @@ import { join } from 'path'
 import { Address, PrivateKey } from 'bitcore-lib-xec'
 
 import {
+  ForwardingInputClaim,
+  isPaidSendReservation,
   OrdinaryScriptDelta,
   OrdinaryScriptRefresh,
   ReceivedOutputSettlement,
@@ -34,9 +36,27 @@ function openProviderDatabase(location: string): Promise<LevelDB> {
 const metadataKeys = {
   schemaVersion: 'schemaVersion',
   lastServerTime: 'lastServerTime',
+  forwardingClaims: 'forwardingClaims',
 }
 
 const currentSchemaVersion = 1
+
+function isCanonicalForwardingInput(id: unknown): id is UtxoId {
+  return (
+    typeof id === 'string' &&
+    id.trim() === id &&
+    /^[a-f0-9]{64}_(0|[1-9]\d{0,9})$/.test(id) &&
+    Number(id.slice(65)) <= 0xffffffff
+  )
+}
+
+function isForwardingTransactionId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length === 64 &&
+    /^[a-f0-9]{64}$/.test(value)
+  )
+}
 
 // JSON.parse can round a fractional value to an integer or underflow to zero.
 function isExactJsonInteger(value: string): boolean {
@@ -71,27 +91,30 @@ function describePutAdmission(
   value: string,
 ): WalletPutAdmission | undefined {
   const invalidNumberHolders = new WeakSet<object>()
-  const snapshot: unknown = JSON.parse(value, function (
-    this: object,
-    key: string,
-    field: unknown,
-    context?: { source?: string },
-  ) {
-    if (
-      (key === 'outputIndex' || key === 'satoshis') &&
-      typeof field === 'number'
+  const snapshot: unknown = JSON.parse(
+    value,
+    function (
+      this: object,
+      key: string,
+      field: unknown,
+      context?: { source?: string },
     ) {
-      const source = context?.source
       if (
-        typeof source === 'string'
-          ? !isExactJsonInteger(source)
-          : requiresPutNumberSource
+        (key === 'outputIndex' || key === 'satoshis') &&
+        typeof field === 'number'
       ) {
-        invalidNumberHolders.add(this)
+        const source = context?.source
+        if (
+          typeof source === 'string'
+            ? !isExactJsonInteger(source)
+            : requiresPutNumberSource
+        ) {
+          invalidNumberHolders.add(this)
+        }
       }
-    }
-    return field
-  })
+      return field
+    },
+  )
   if (
     snapshot === null ||
     typeof snapshot !== 'object' ||
@@ -245,8 +268,16 @@ function snapshotReceiptRow(value: unknown): ReceiptRow {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Invalid wallet receipt outpoint')
   }
-  const { txId, outputIndex, address, satoshis, type, frozen, privKey } =
-    value as Record<string, unknown>
+  const {
+    txId,
+    outputIndex,
+    address,
+    satoshis,
+    type,
+    frozen,
+    privKey,
+    paidSendReservation,
+  } = value as Record<string, unknown>
   if (
     typeof txId !== 'string' ||
     !/^[0-9a-f]{64}$/i.test(txId) ||
@@ -261,7 +292,9 @@ function snapshotReceiptRow(value: unknown): ReceiptRow {
     satoshis < 0 ||
     typeof type !== 'string' ||
     !type ||
-    (frozen !== undefined && typeof frozen !== 'boolean')
+    (frozen !== undefined && typeof frozen !== 'boolean') ||
+    (paidSendReservation !== undefined &&
+      (!isPaidSendReservation(paidSendReservation) || frozen !== true))
   ) {
     throw new Error('Invalid wallet receipt outpoint')
   }
@@ -278,7 +311,16 @@ function snapshotReceiptRow(value: unknown): ReceiptRow {
       throw new Error()
     }
     return {
-      row: { txId, outputIndex, address, satoshis, type, frozen, privKey: key },
+      row: {
+        txId,
+        outputIndex,
+        address,
+        satoshis,
+        type,
+        frozen,
+        privKey: key,
+        paidSendReservation,
+      },
       publicKey,
     }
   } catch {
@@ -299,7 +341,9 @@ function sameReceiptOutput(left: ReceiptRow, right: ReceiptRow): boolean {
   )
 }
 
-function snapshotCachedReceiptRow(row: Utxo | undefined): ReceiptRow | undefined {
+function snapshotCachedReceiptRow(
+  row: Utxo | undefined,
+): ReceiptRow | undefined {
   if (row !== undefined) {
     try {
       return snapshotReceiptRow(row)
@@ -312,7 +356,7 @@ function snapshotCachedReceiptRow(row: Utxo | undefined): ReceiptRow | undefined
 async function readReceiptRow(
   db: LevelDB,
   id: UtxoId,
-): Promise<ReceiptRow | undefined> {
+): Promise<ReceiptWrite | undefined> {
   let value: string
   try {
     value = await db.get(id)
@@ -333,7 +377,7 @@ async function readReceiptRow(
     if (calcUtxoId(snapshot.row) !== id) {
       throw new Error()
     }
-    return snapshot
+    return { ...snapshot, value }
   } catch {
     // Parse/decoder exceptions may contain the record text.
     throw new Error('Invalid stored wallet receipt outpoint')
@@ -352,6 +396,9 @@ export class LevelUtxoStore implements UtxoStore {
   private closing = false
   private loading = false
   private pending: Promise<void> = Promise.resolve()
+  private readonly pendingOutpointWrites = new Map<UtxoId, symbol>()
+  private forwardingInputs = new Set<UtxoId>()
+  private forwardingClaims = new Map<UtxoId, string>()
   private eagerMutationRevision = Symbol()
   private iteratorOwner = Symbol()
   private closeAttempt?: Promise<void>
@@ -367,7 +414,12 @@ export class LevelUtxoStore implements UtxoStore {
   }
 
   get db() {
-    if (this.opening || this.closing || !this.openedDb || !this.openedMetadataDb) {
+    if (
+      this.opening ||
+      this.closing ||
+      !this.openedDb ||
+      !this.openedMetadataDb
+    ) {
       throw new Error('No db opened')
     }
     return this.openedDb
@@ -386,7 +438,10 @@ export class LevelUtxoStore implements UtxoStore {
     this.opening = true
     try {
       this.openedDb = await openProviderDatabase(this.utxoDbLocation)
-      this.openedMetadataDb = await openProviderDatabase(this.metadataDbLocation)
+      this.openedMetadataDb = await openProviderDatabase(
+        this.metadataDbLocation,
+      )
+      await this.loadForwardingClaims(this.openedMetadataDb)
       const dbSchemaVersion = await this.getSchemaVersion()
       if (dbSchemaVersion === 0) {
         await this.setSchemaVersion(currentSchemaVersion)
@@ -582,6 +637,323 @@ export class LevelUtxoStore implements UtxoStore {
     return this.cache.get(id)
   }
 
+  getSpendableUtxos(candidates?: readonly Utxo[]): Utxo[] {
+    this.assertMutationAdmission()
+    const entries = candidates
+      ? candidates.map(output => [calcUtxoId(output), output] as const)
+      : [...this.cache]
+    return entries
+      .filter(
+        ([id, output]) =>
+          !output.frozen &&
+          !this.cache.get(id)?.frozen &&
+          !this.cache.get(id)?.paidSendReservation &&
+          !this.pendingOutpointWrites.has(id) &&
+          !this.forwardingInputs.has(id.toLowerCase()),
+      )
+      .map(([, output]) => output)
+  }
+
+  private holdOutpointWrites(ids: readonly UtxoId[]) {
+    const write = Symbol()
+    for (const id of ids) this.pendingOutpointWrites.set(id, write)
+    return () => {
+      for (const id of ids) {
+        if (this.pendingOutpointWrites.get(id) === write) {
+          this.pendingOutpointWrites.delete(id)
+        }
+      }
+    }
+  }
+
+  private async loadForwardingClaims(db: LevelDB) {
+    let raw: string
+    try {
+      raw = await db.get(metadataKeys.forwardingClaims)
+    } catch (error) {
+      if ((error as { type?: string } | null)?.type !== 'NotFoundError') {
+        throw error
+      }
+      raw = '[]'
+    }
+    let rows: unknown
+    try {
+      rows = JSON.parse(raw)
+    } catch {
+      throw new Error('Invalid stored wallet forwarding claims')
+    }
+    const claims = new Map<UtxoId, string>()
+    if (!Array.isArray(rows))
+      throw new Error('Invalid stored wallet forwarding claims')
+    for (const entry of rows) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        !isCanonicalForwardingInput(entry[0]) ||
+        !isForwardingTransactionId(entry[1]) ||
+        claims.has(entry[0])
+      ) {
+        throw new Error('Invalid stored wallet forwarding claims')
+      }
+      claims.set(entry[0], entry[1])
+    }
+    this.forwardingClaims = claims
+    this.forwardingInputs = new Set(claims.keys())
+  }
+
+  private async saveForwardingClaims(db: LevelDB, claims: Map<UtxoId, string>) {
+    await db.batch(
+      [
+        {
+          type: 'put',
+          key: metadataKeys.forwardingClaims,
+          value: JSON.stringify([...claims]),
+        },
+      ],
+      { sync: true },
+    )
+    this.forwardingClaims = claims
+  }
+
+  async claimForwardingInputs(
+    ids: readonly UtxoId[],
+    isCurrent: () => boolean,
+    transactionId: string,
+  ): Promise<ForwardingInputClaim | undefined> {
+    this.assertMutationAdmission()
+    const db = this.getMetadataDatabase()
+    const storeIsCurrent = () =>
+      this.openedMetadataDb === db &&
+      !this.closing &&
+      !this.loading &&
+      !this.hasFailure()
+    const requested = new Set(ids.map(id => id.toLowerCase()))
+    if (
+      !ids.length ||
+      !isForwardingTransactionId(transactionId) ||
+      requested.size !== ids.length ||
+      [...requested].some(
+        id => !isCanonicalForwardingInput(id) || this.forwardingInputs.has(id),
+      ) ||
+      [...this.pendingOutpointWrites.keys()].some(id =>
+        requested.has(id.toLowerCase()),
+      ) ||
+      [...this.cache].some(
+        ([id, row]) =>
+          row.paidSendReservation && requested.has(id.toLowerCase()),
+      ) ||
+      !isCurrent()
+    ) {
+      return
+    }
+    for (const id of requested) this.forwardingInputs.add(id)
+    let admitted = false
+    await this.enqueue('claim forwarding inputs', async () => {
+      if (!storeIsCurrent() || !isCurrent()) return
+      const previous = this.forwardingClaims
+      const claims = new Map(this.forwardingClaims)
+      for (const id of requested) claims.set(id, transactionId)
+      await this.saveForwardingClaims(db, claims)
+      if (!storeIsCurrent() || !isCurrent()) {
+        // No caller has received the claim, and Close still awaits this write.
+        await this.saveForwardingClaims(db, previous)
+        return
+      }
+      admitted = true
+    })
+    if (!admitted) {
+      for (const id of requested) this.forwardingInputs.delete(id)
+      return
+    }
+    let release: Promise<void> | undefined
+    const ownsClaim = () =>
+      [...requested].every(
+        id => this.forwardingClaims.get(id) === transactionId,
+      )
+    return {
+      isCurrent: () =>
+        storeIsCurrent() && isCurrent() && !release && ownsClaim(),
+      release: async () => {
+        if (!release) {
+          this.assertMutationAdmission()
+          if (this.openedMetadataDb !== db || !ownsClaim()) {
+            throw new Error('Wallet forwarding claim changed')
+          }
+          release = this.enqueue('release forwarding inputs', async () => {
+            if (this.hasFailure() || !ownsClaim()) {
+              throw new Error('Wallet forwarding claim is unavailable')
+            }
+            const claims = new Map(this.forwardingClaims)
+            for (const id of requested) claims.delete(id)
+            await this.saveForwardingClaims(db, claims)
+            for (const id of requested) this.forwardingInputs.delete(id)
+          })
+        }
+        await release
+      },
+    }
+  }
+
+  reservePaidSendInputs(
+    reservationId: string,
+    outputs: readonly Utxo[],
+    isCurrent: () => boolean,
+  ): Promise<boolean> {
+    if (!isPaidSendReservation(reservationId)) {
+      throw new Error('Invalid paid-send reservation')
+    }
+    this.assertMutationAdmission()
+    const db = this.db
+    const reservations = outputs.map(output => ({
+      id: calcUtxoId(output),
+      output,
+      expected: snapshotReceiptRow(output),
+    }))
+    const ids = reservations.map(({ id }) => id)
+    const sameStore = () =>
+      isCurrent() && this.openedDb === db && !this.closing && !this.loading
+    const stillAvailable = () =>
+      sameStore() &&
+      reservations.every(({ id, output, expected }) => {
+        if (
+          this.cache.get(id) !== output ||
+          this.deletedUtxos.has(id) ||
+          this.forwardingInputs.has(id.toLowerCase())
+        ) {
+          return false
+        }
+        const actual = snapshotCachedReceiptRow(output)
+        return (
+          actual !== undefined &&
+          actual.row.frozen !== true &&
+          sameReceiptOutput(actual, expected)
+        )
+      })
+    if (
+      !ids.length ||
+      new Set(ids).size !== ids.length ||
+      ids.some(id => this.pendingOutpointWrites.has(id)) ||
+      !stillAvailable()
+    ) {
+      return Promise.resolve(false)
+    }
+    const release = this.holdOutpointWrites(ids)
+    let confirmed = false
+    const operation = this.enqueue('reserve paid-send inputs', async () => {
+      if (!stillAvailable()) return
+      this.assertMutationAdmission()
+      const writes: LevelDBBatchOperation[] = []
+      for (const { id, expected } of reservations) {
+        const stored = await readReceiptRow(db, id)
+        if (
+          stored === undefined ||
+          stored.row.frozen === true ||
+          !sameReceiptOutput(stored, expected)
+        ) {
+          return
+        }
+        writes.push({
+          type: 'put',
+          key: id,
+          value: JSON.stringify({
+            ...(JSON.parse(stored.value) as Utxo),
+            frozen: true,
+            paidSendReservation: reservationId,
+          }),
+        })
+      }
+      if (!stillAvailable()) return
+      this.eagerMutationRevision = Symbol()
+      for (const { output } of reservations) {
+        output.frozen = true
+        output.paidSendReservation = reservationId
+      }
+      // A provider failure can occur after admission. Keep those rows frozen
+      // in memory while the store reports that the write could not be verified.
+      await db.batch(writes, { sync: true })
+      confirmed =
+        sameStore() &&
+        reservations.every(
+          ({ id, output }) =>
+            this.cache.get(id) === output &&
+            output.frozen === true &&
+            output.paidSendReservation === reservationId,
+        )
+    })
+    void operation.then(release, release)
+    return this.observe(operation.then(() => confirmed))
+  }
+
+  releaseUnsubmittedPaidSendInputs(
+    reservationId: string,
+    ids: readonly UtxoId[],
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    if (
+      !isPaidSendReservation(reservationId) ||
+      ids.some(id => !/^[0-9a-f]{64}_\d{1,10}$/i.test(id))
+    ) {
+      throw new Error('Invalid paid-send release')
+    }
+    this.assertMutationAdmission()
+    const db = this.db
+    const cache = this.cache
+    const ownsStore = () => this.openedDb === db && this.cache === cache
+    const canRelease = () => isCurrent() && ownsStore() && !this.closing
+    const reservedIds = new Set(ids)
+    let applied = false
+    const operation = this.enqueue('release paid-send inputs', async () => {
+      if (!canRelease()) return
+      const writes: LevelDBBatchOperation[] = []
+      const locallyReserved = new Map<UtxoId, Utxo>()
+      for (const id of reservedIds) {
+        const saved = await readReceiptRow(db, id)
+        const cached = cache.get(id)
+        if (cached?.paidSendReservation === reservationId) {
+          if (
+            saved === undefined ||
+            !sameReceiptOutput(snapshotReceiptRow(cached), saved) ||
+            (saved.row.frozen === true &&
+              saved.row.paidSendReservation !== reservationId)
+          ) {
+            throw new Error('Paid-send reservation changed in storage')
+          }
+          locallyReserved.set(id, cached)
+        }
+        if (saved?.row.paidSendReservation !== reservationId) {
+          continue
+        }
+        if (cached && cached.paidSendReservation !== reservationId) {
+          throw new Error('Paid-send reservation changed in memory')
+        }
+        const row = JSON.parse(saved.value) as Utxo
+        delete row.paidSendReservation
+        row.frozen = false
+        writes.push({ type: 'put', key: id, value: JSON.stringify(row) })
+      }
+      if (!canRelease()) return
+      if (writes.length) await db.batch(writes, { sync: true })
+      if (ownsStore() && locallyReserved.size) {
+        this.eagerMutationRevision = Symbol()
+        for (const [id, row] of locallyReserved) {
+          if (
+            cache.get(id) === row &&
+            row.paidSendReservation === reservationId
+          ) {
+            delete row.paidSendReservation
+            row.frozen = false
+          }
+        }
+      }
+      applied = true
+    })
+    return this.observe(
+      operation.then(() => {
+        if (!applied) throw new Error('Paid-send release context changed')
+      }),
+    )
+  }
+
   prepareOrdinaryScriptRefresh(
     address: string,
     publish?: (delta: OrdinaryScriptDelta) => void,
@@ -614,6 +986,7 @@ export class LevelUtxoStore implements UtxoStore {
         }
         this.assertMutationAdmission()
         let outcome: 'applied' | 'superseded' = 'superseded'
+        let releaseWrites: (() => void) | undefined
         const operation = this.enqueue('ordinary script refresh', async () => {
           if (!isCurrent()) {
             return
@@ -653,7 +1026,7 @@ export class LevelUtxoStore implements UtxoStore {
 
           const operations: LevelDBBatchOperation[] = []
           const removals: UtxoId[] = []
-          const additions: OrdinaryScriptDelta['added'][number][] = []
+          const additions: { id: UtxoId; row: Utxo }[] = []
           for (const [id, row] of removed) {
             if (
               cache.get(id) === row &&
@@ -669,23 +1042,32 @@ export class LevelUtxoStore implements UtxoStore {
           for (const [id, output] of added) {
             if (!cache.has(id) && !this.deletedUtxos.has(id)) {
               operations.push({ type: 'put', key: id, value: output.value })
-              additions.push({ id, satoshis: output.row.satoshis })
+              additions.push({ id, row: output.row })
             }
           }
           if (!isCurrent()) {
             return
           }
           if (operations.length) {
+            releaseWrites = this.holdOutpointWrites(
+              additions.map(({ id }) => id),
+            )
             const persisted = db.batch(operations)
             try {
               for (const id of removals) {
                 cache.delete(id)
                 this.deletedUtxos.add(id)
               }
-              for (const { id } of additions) {
-                cache.set(id, added.get(id)!.row)
+              for (const { id, row } of additions) {
+                cache.set(id, row)
               }
-              publish?.({ added: additions, removed: removals })
+              publish?.({
+                added: additions.map(({ id, row }) => ({
+                  id,
+                  satoshis: row.satoshis,
+                })),
+                removed: removals,
+              })
             } catch (projectionError) {
               try {
                 await persisted
@@ -703,6 +1085,10 @@ export class LevelUtxoStore implements UtxoStore {
           }
           outcome = 'applied'
         })
+        void operation.then(
+          () => releaseWrites?.(),
+          () => releaseWrites?.(),
+        )
         return this.observe(operation.then(() => outcome))
       } catch (error) {
         return this.observe(Promise.reject(error))
@@ -754,6 +1140,7 @@ export class LevelUtxoStore implements UtxoStore {
         !this.loading &&
         !this.closing
       let outcome: ReceivedOutputSettlement = 'superseded'
+      let releaseWrites: (() => void) | undefined
       const operation = this.enqueue('receipt outputs', async () => {
         if (!isCurrent()) {
           return
@@ -849,11 +1236,13 @@ export class LevelUtxoStore implements UtxoStore {
           }
         }
 
-        const writes: LevelDBBatchOperation[] = additions.map(({ id, output }) => ({
-          type: 'put',
-          key: id,
-          value: output.value,
-        }))
+        const writes: LevelDBBatchOperation[] = additions.map(
+          ({ id, output }) => ({
+            type: 'put',
+            key: id,
+            value: output.value,
+          }),
+        )
         const beforeWrite = firstBlockedTarget()
         if (beforeWrite || !isCurrent()) {
           outcome = beforeWrite ?? 'superseded'
@@ -864,6 +1253,7 @@ export class LevelUtxoStore implements UtxoStore {
           return
         }
 
+        releaseWrites = this.holdOutpointWrites(additions.map(({ id }) => id))
         const settlement = db.batch(writes)
         try {
           if (sameStore()) {
@@ -907,6 +1297,10 @@ export class LevelUtxoStore implements UtxoStore {
           outcome = 'superseded'
         }
       })
+      void operation.then(
+        () => releaseWrites?.(),
+        () => releaseWrites?.(),
+      )
       return this.observe(operation.then(() => outcome))
     } catch (error) {
       return this.observe(Promise.reject(error))
@@ -917,17 +1311,25 @@ export class LevelUtxoStore implements UtxoStore {
     void this.admitDelete(id)
   }
 
-  deleteByIdWithReceipt(id: UtxoId): UtxoDeleteAdmission {
-    return { settlement: this.admitDelete(id), projectionFailed: false }
+  deleteByIdWithReceipt(
+    id: UtxoId,
+    options?: { sync?: boolean },
+  ): UtxoDeleteAdmission {
+    return {
+      settlement: this.admitDelete(id, options),
+      projectionFailed: false,
+    }
   }
 
-  private admitDelete(id: UtxoId): Promise<void> {
+  private admitDelete(id: UtxoId, options?: { sync?: boolean }): Promise<void> {
     this.assertMutationAdmission()
     const db = this.db
     this.eagerMutationRevision = Symbol()
     this.cache.delete(id)
     this.deletedUtxos.add(id)
-    return this.enqueue('delete', () => db.del(id))
+    return this.enqueue('delete', () =>
+      options?.sync ? db.del(id, { sync: true }) : db.del(id),
+    )
   }
 
   put(outpoint: Utxo): void {
@@ -976,8 +1378,14 @@ export class LevelUtxoStore implements UtxoStore {
     }
     this.assertMutationAdmission()
     const index = calcUtxoId(outpoint)
-    if (this.deletedUtxos.has(index)) {
+    if (
+      this.deletedUtxos.has(index) ||
+      this.cache.get(index)?.paidSendReservation
+    ) {
       return undefined
+    }
+    if (outpoint.paidSendReservation !== undefined) {
+      throw new Error('Paid-send reservations require dedicated admission')
     }
     const value = JSON.stringify(outpoint)
     if (typeof value !== 'string') {
@@ -985,7 +1393,10 @@ export class LevelUtxoStore implements UtxoStore {
     }
     // Serialization may invoke object code. Recheck before accepting work.
     this.assertMutationAdmission()
-    if (this.deletedUtxos.has(index)) {
+    if (
+      this.deletedUtxos.has(index) ||
+      this.cache.get(index)?.paidSendReservation
+    ) {
       return undefined
     }
     const admission = describe ? describePutAdmission(index, value) : undefined
@@ -997,8 +1408,10 @@ export class LevelUtxoStore implements UtxoStore {
       return putSuperseded
     }
     this.eagerMutationRevision = Symbol()
+    const releaseWrites = this.holdOutpointWrites([index])
     this.cache.set(index, outpoint)
-    void this.enqueue('put', () => db.put(index, value))
+    const operation = this.enqueue('put', () => db.put(index, value))
+    void operation.then(releaseWrites, releaseWrites)
     return admission
   }
 
@@ -1009,9 +1422,10 @@ export class LevelUtxoStore implements UtxoStore {
     }
     const utxo = this.getById(utxoId)
     if (utxo === undefined) {
-      console.error(`trying to freeze non-existant utxo ${utxoId}`)
+      console.error('Unable to freeze a missing wallet outpoint')
       return
     }
+    if (utxo.paidSendReservation) return
     this.eagerMutationRevision = Symbol()
     utxo.frozen = true
     this.put(utxo)
@@ -1021,9 +1435,10 @@ export class LevelUtxoStore implements UtxoStore {
     this.assertMutationAdmission()
     const utxo = this.getById(utxoId)
     if (utxo === undefined) {
-      console.error(`trying to unfreeze non-existant utxo ${utxoId}`)
+      console.error('Unable to unfreeze a missing wallet outpoint')
       return
     }
+    if (utxo.paidSendReservation) return
     this.eagerMutationRevision = Symbol()
     utxo.frozen = false
     this.put(utxo)
@@ -1039,7 +1454,11 @@ export class LevelUtxoStore implements UtxoStore {
     try {
       value = await db.get(metadataKeys.schemaVersion)
     } catch (err: any) {
-      if (err !== null && typeof err === 'object' && err.type === 'NotFoundError') {
+      if (
+        err !== null &&
+        typeof err === 'object' &&
+        err.type === 'NotFoundError'
+      ) {
         return 0
       }
       throw err
@@ -1077,11 +1496,16 @@ export class LevelUtxoStore implements UtxoStore {
   private ownedOutpointIterator(onlyFrozen: boolean): OutpointIterator {
     const db = this.db
     const owner = this.iteratorOwner
-    return new OutpointIterator(db, onlyFrozen, () => {
-      if (this.iteratorOwner !== owner) {
-        throw new Error('Wallet outpoint iterator owner is closed')
-      }
-    })
+    return new OutpointIterator(
+      db,
+      onlyFrozen,
+      () => {
+        if (this.iteratorOwner !== owner) {
+          throw new Error('Wallet outpoint iterator owner is closed')
+        }
+      },
+      true,
+    )
   }
 
   async utxosIter(): Promise<AsyncIterableIterator<Utxo>> {
@@ -1102,7 +1526,14 @@ export class LevelUtxoStore implements UtxoStore {
           throw this.operationFailure
         }
         const staged = new Map<UtxoId, Utxo>()
-        const outpointIterator = new OutpointIterator(db, false)
+        // Reload paid-send ownership without making those inputs spendable.
+        const outpointIterator = new OutpointIterator(
+          db,
+          false,
+          undefined,
+          true,
+          true,
+        )
         for await (const outpoint of outpointIterator) {
           staged.set(calcUtxoId(outpoint), outpoint)
         }
@@ -1128,7 +1559,7 @@ export class LevelUtxoStore implements UtxoStore {
   }
 
   /**
-   * This will delete everything in the store! Don't call it by accident!
+   * Clear cached wallet data while retaining unresolved transaction claims.
    */
   clear(): Promise<void> {
     try {
@@ -1140,7 +1571,12 @@ export class LevelUtxoStore implements UtxoStore {
       this.deletedUtxos = new Set<UtxoId>()
       return this.enqueue('clear', async () => {
         await db.clear()
-        await metadataDb.clear()
+        if (this.forwardingClaims.size) {
+          await metadataDb.clear({ lt: metadataKeys.forwardingClaims })
+          await metadataDb.clear({ gt: metadataKeys.forwardingClaims })
+        } else {
+          await metadataDb.clear()
+        }
         this.schemaVersion = undefined
       })
     } catch (error) {

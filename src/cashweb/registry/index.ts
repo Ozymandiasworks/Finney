@@ -23,6 +23,8 @@ import { calcUtxoId } from '../wallet/helpers'
 import { Opcode } from 'app/local_modules/bitcore-lib-xec'
 import { BroadcastEntry, BroadcastMessage, ForumPost } from './broadcast_pb'
 import { ForumMessage, ForumMessageEntry } from '../types/forum'
+import { verifyProfileMetadata } from '../relay/profile-validation'
+import { externalHttpUrl } from '../../utils/external-link'
 import {
   isLocalDevelopmentUrl,
   LOCAL_DEVELOPMENT_TOKEN,
@@ -153,25 +155,27 @@ export class RegistryHandler {
     // Get metadata
     const metadata = await this._uniformSample(legacyAddress)
     assert(metadata, 'Missing metadata from registry')
-    const rawAddressMetadata = metadata.getPayload()
-    assert(
-      typeof rawAddressMetadata !== 'string',
-      'rawAddressMetadata is a string?',
-    )
-    const payload = AddressMetadata.deserializeBinary(rawAddressMetadata)
+    return this.decodeRelayUrl(legacyAddress, metadata)
+  }
 
-    // Find vCard
-    function isRelay(entry: Entry) {
-      return entry.getKind() === 'relay-server'
-    }
-    const entryList = payload.getEntriesList()
-    const entry = entryList.find(isRelay)
+  decodeRelayUrl(legacyAddress: string, metadata: SignedPayload) {
+    const { rawPayload } = verifyProfileMetadata(
+      metadata,
+      legacyAddress,
+      this.networkName,
+    )
+    const payload = AddressMetadata.deserializeBinary(rawPayload)
+
+    const entry = payload
+      .getEntriesList()
+      .find(item => item.getKind() === 'relay-server')
     if (!entry) {
       return null
     }
     const entryData = entry.getBody()
     assert(typeof entryData !== 'string', 'entryData is a string')
     const relayUrl = new TextDecoder().decode(entryData)
+    assert(externalHttpUrl(relayUrl), 'Invalid signed relay URL')
     return relayUrl
   }
 

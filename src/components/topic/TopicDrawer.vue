@@ -16,6 +16,7 @@
           <q-item-section>
             <q-slider
               v-model="filterModel"
+              :disable="settingsBlocked"
               dense
               :min="-3"
               :max="10"
@@ -29,7 +30,12 @@
             <q-item-label caption>({{ transformedOffering }} XEC)</q-item-label>
           </q-item-section>
           <q-item-section>
-            <q-slider v-model="offeringModel" :min="0" :max="10"></q-slider>
+            <q-slider
+              v-model="offeringModel"
+              :disable="settingsBlocked"
+              :min="0"
+              :max="10"
+            ></q-slider>
           </q-item-section>
         </q-item>
         <q-separator />
@@ -40,7 +46,7 @@
 
 <script lang="ts">
 // import { storeToRefs } from 'pinia'
-import { defineComponent, ref, computed, watch } from 'vue'
+import { defineComponent, ref, computed, nextTick, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 
 import { useTopicStore } from 'src/stores/topics'
@@ -55,6 +61,13 @@ export default defineComponent({
   setup(props) {
     const topicStore = useTopicStore()
     const { topics } = storeToRefs(topicStore)
+    const settingsAdmission = computed(() => topicStore.settingsAdmission)
+    const settingsBlocked = computed(
+      () =>
+        settingsAdmission.value !== 'valid' &&
+        settingsAdmission.value !== 'missing',
+    )
+    let loadingModels = false
     const filterModel = ref(0)
     const offeringModel = ref(0)
 
@@ -85,13 +98,22 @@ export default defineComponent({
     }
 
     watch(() => props.topic, updateModels)
+    watch(settingsAdmission, async () => {
+      if (settingsBlocked.value) return
+      loadingModels = true
+      updateModels()
+      await nextTick()
+      loadingModels = false
+    })
     updateModels()
 
     watch(transformedFilter, newValue => {
+      if (settingsBlocked.value || loadingModels) return
       topicStore.topics[props.topic].threshold = newValue * 100
     })
 
     watch(transformedOffering, newValue => {
+      if (settingsBlocked.value || loadingModels) return
       topicStore.topics[props.topic].offering = newValue * 100
     })
 
@@ -100,6 +122,7 @@ export default defineComponent({
       filterModel,
       transformedOffering,
       offeringModel,
+      settingsBlocked,
     }
   },
 })

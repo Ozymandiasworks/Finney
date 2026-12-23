@@ -11,6 +11,7 @@
             style="width: 250px"
             @keyup.enter.prevent="refreshContent"
             clearable
+            :disable="settingsBlocked"
           />
         </q-item>
 
@@ -22,6 +23,7 @@
             label="Sort"
             style="width: 250px"
             use-input
+            :disable="settingsBlocked"
           />
         </q-item>
 
@@ -33,6 +35,7 @@
             label="Duration"
             style="width: 250px"
             use-input
+            :disable="settingsBlocked"
           />
         </q-item>
 
@@ -43,6 +46,7 @@
             label="Vote Threshold"
             style="width: 250px"
             use-input
+            :disable="settingsBlocked"
           />
         </q-item>
 
@@ -62,7 +66,7 @@
 <script lang="ts">
 import { useForumStore } from 'src/stores/forum'
 import { storeToRefs } from 'pinia'
-import { defineComponent } from 'vue'
+import { computed, defineComponent } from 'vue'
 
 import { sortModes, SortMode } from '../../utils/sorting'
 
@@ -77,12 +81,18 @@ export default defineComponent({
     const forum = useForumStore()
     const { topics, selectedTopic, sortMode, duration, voteThreshold } =
       storeToRefs(forum)
+    const settingsAdmission = computed(() => forum.settingsAdmission)
     return {
       topics,
       storeSelectedTopic: selectedTopic,
       storeSortMode: sortMode,
       storeDuration: duration,
       storeVoteThreshold: voteThreshold,
+      settingsBlocked: computed(
+        () =>
+          settingsAdmission.value !== 'valid' &&
+          settingsAdmission.value !== 'missing',
+      ),
       refreshMessages: forum.refreshMessages,
       setSelectedTopic: forum.setSelectedTopic,
       setSortMode: forum.setSortMode,
@@ -99,7 +109,10 @@ export default defineComponent({
   },
   methods: {
     refreshContent() {
-      this.refreshMessages({ wallet: this.$wallet, topic: this.selectedTopic })
+      void this.refreshMessages({
+        wallet: this.$wallet,
+        topic: this.selectedTopic,
+      }).catch(() => console.error('Unable to refresh forum history'))
     },
     setTopic(text: string) {
       this.selectedTopic = text

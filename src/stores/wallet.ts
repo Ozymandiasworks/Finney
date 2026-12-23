@@ -2,9 +2,10 @@ import { defineStore } from 'pinia'
 import { markRaw, toRaw } from 'vue'
 
 import { calcUtxoId } from '../cashweb/wallet/helpers'
-import { store as levelOutpointStore } from '../adapters/level-utxo-store'
+import { getLevelUtxoStore } from '../adapters/level-utxo-store'
 import { HDPrivateKey } from 'bitcore-lib-xec'
 import { Utxo } from 'src/cashweb/types/utxo'
+import { readSettingsRecord } from './settings-record'
 
 export interface State {
   xPrivKey: HDPrivateKey | null
@@ -12,6 +13,7 @@ export interface State {
   seedPhrase: string | null
   balance: number
   feePerByte: number
+  setupPending: boolean
 }
 
 const defaultWalletState: State = {
@@ -20,22 +22,29 @@ const defaultWalletState: State = {
   balance: 0,
   seedPhrase: null,
   xPrivKey: null,
+  setupPending: false,
 }
 
-export type RestorableState = Omit<State, 'xPrivKey'> & { xPrivKey: unknown }
+export type RestorableState = Omit<State, 'xPrivKey' | 'setupPending'> & {
+  xPrivKey: unknown
+  setupPending?: unknown
+}
 
 export async function rehydrateWallet(wallet: RestorableState): Promise<State> {
+  const setupPending =
+    wallet?.setupPending !== undefined && wallet.setupPending !== false
   if (!wallet || !wallet.xPrivKey) {
     return {
       ...defaultWalletState,
-      seedPhrase: wallet.seedPhrase,
+      seedPhrase: wallet?.seedPhrase ?? null,
+      setupPending,
     }
   }
   let balance = 0
   const utxos: Record<string, number> = {}
   // FIXME: This shouldn't be necessary, but the GUI needs real time
   // balance updates. In the future, we should just aggregate a total over time here.
-  const store = await levelOutpointStore
+  const store = await getLevelUtxoStore()
   await store.loadData()
   const utxoMap = store.getUtxoMap()
   for (const [utxoId, utxo] of utxoMap) {
@@ -51,6 +60,7 @@ export async function rehydrateWallet(wallet: RestorableState): Promise<State> {
     utxos,
     seedPhrase: wallet.seedPhrase,
     xPrivKey: markRaw(HDPrivateKey.fromObject(wallet.xPrivKey)),
+    setupPending,
   }
 }
 
@@ -59,13 +69,17 @@ export const useWalletStore = defineStore('wallet', {
     ...defaultWalletState,
   }),
   actions: {
-    reset() {
-      this.xPrivKey = null
-      this.utxos = {}
-      this.balance = 0
+    beginSetup() {
+      this.setupPending = true
     },
-    setXPrivKey(xPrivKey: HDPrivateKey) {
-      this.xPrivKey = markRaw(xPrivKey)
+    stageSetup(xPrivKey: HDPrivateKey, seedPhrase: string) {
+      this.$patch(state => {
+        state.xPrivKey = markRaw(xPrivKey)
+        state.seedPhrase = seedPhrase
+        state.utxos = {}
+        state.balance = 0
+        state.setupPending = true
+      })
     },
     setSeedPhrase(seedPhrase: string) {
       this.seedPhrase = seedPhrase
@@ -84,27 +98,31 @@ export const useWalletStore = defineStore('wallet', {
     },
   },
   storage: {
-    save(storage, _mutation, state): void {
+    save(storage, state): Promise<void> {
       const wallet = {
         xPrivKey: state.xPrivKey ? toRaw(state.xPrivKey).toObject() : null,
         seedPhrase: state.seedPhrase,
         utxos: {},
         feePerByte: 2,
         balance: 0,
+        setupPending: state.setupPending,
       }
-      storage.put('wallet', JSON.stringify(wallet))
+      return storage.put('wallet', JSON.stringify(wallet))
     },
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async restore(storage): Promise<Partial<State>> {
-      let wallet = '{}'
+      const wallet = await readSettingsRecord(storage, 'wallet')
+      if (wallet === undefined) return { ...defaultWalletState }
+      let saved: unknown
       try {
-        wallet = await storage.get('wallet')
-      } catch (err) {
-        //
+        saved = JSON.parse(wallet)
+      } catch {
+        throw new Error('Invalid wallet settings')
       }
-      const deserializedWallet = JSON.parse(wallet) as RestorableState
-      const rehydratedWallet = await rehydrateWallet(deserializedWallet)
-      return rehydratedWallet
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+        throw new Error('Invalid wallet settings')
+      }
+      return rehydrateWallet(saved as RestorableState)
     },
   },
 })

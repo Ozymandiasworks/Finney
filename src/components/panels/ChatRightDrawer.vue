@@ -90,6 +90,8 @@ import ContactCard from './ContactCard.vue'
 import SendLotusDialog from '../dialogs/SendLotusDialog.vue'
 import { useContactStore } from 'src/stores/contacts'
 import { useChatStore } from 'src/stores/chats'
+import { SATS_PER_XEC } from 'src/utils/constants'
+import { parseXecAmount } from 'src/utils/xec-amount'
 
 export default defineComponent({
   setup() {
@@ -130,16 +132,14 @@ export default defineComponent({
     },
     stampAmount: {
       get(): string {
-        return Number(this.getStampAmount(this.address) / 100).toFixed(2)
+        return (this.getStampAmount(this.address) / SATS_PER_XEC).toFixed(2)
       },
       set(amount: string) {
-        const amountNumber = Number(amount)
-        if (isNaN(amountNumber)) {
-          return
-        }
+        const satoshis = parseXecAmount(amount)
+        if (satoshis === null) return
         this.setStampAmount({
           address: this.address,
-          stampAmount: Number(amountNumber) * 100,
+          stampAmount: satoshis,
         })
       },
     },

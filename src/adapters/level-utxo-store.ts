@@ -7,6 +7,8 @@ export async function createStore(): Promise<LevelUtxoStore> {
   return store
 }
 
-export const store = createStore()
-// Observe early failures. Consumers receive the original promise.
-void store.catch(() => undefined)
+let store: Promise<LevelUtxoStore> | undefined
+
+export function getLevelUtxoStore(): Promise<LevelUtxoStore> {
+  return (store ??= createStore())
+}

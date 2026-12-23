@@ -14,6 +14,7 @@
           v-model:acceptancePrice="acceptancePrice"
         />
         <q-card-actions align="right">
+          <share-contact />
           <q-btn
             :label="$t('profileDialog.cancel')"
             color="negative"
@@ -21,6 +22,7 @@
           />
           <q-btn
             :disable="identical"
+            :loading="updating"
             :label="$t('profileDialog.update')"
             color="primary"
             @click="updateRelayData"
@@ -33,10 +35,12 @@
 
 <script lang="ts">
 import { defineComponent } from 'vue'
+import axios from 'axios'
 
 import { useProfileStore } from 'src/stores/my-profile'
 
 import Profile from '../components/Profile.vue'
+import ShareContact from '../components/ShareContact.vue'
 import { errorNotify } from '../utils/notifications'
 
 type ProfileData = {
@@ -68,50 +72,64 @@ export default defineComponent({
       bio: myProfile.profile.bio,
       avatar: myProfile.profile.avatar,
       acceptancePrice: myProfile.inbox.acceptancePrice,
+      updating: false,
+      profileActive: true,
     }
   },
   components: {
     Profile,
+    ShareContact,
+  },
+  beforeUnmount() {
+    this.profileActive = false
   },
   methods: {
     async updateRelayData() {
-      // Set profile
+      if (this.updating || !this.profileActive) return
+      const wallet = this.$wallet
+      const identity = wallet.identityPrivKey
+      if (!identity) return
+      const owner = wallet.stampRestorationBinding
       const client = this.$relayClient
+      const { url, token } = client
+      const route = this.$route
+      const submitted = this.relayData
+      const isCurrent = () =>
+        this.profileActive &&
+        this.$route === route &&
+        this.$wallet === wallet &&
+        wallet.identityPrivKey === identity &&
+        wallet.stampRestorationBinding === owner &&
+        this.$relayClient === client &&
+        client.url === url &&
+        client.token === token
 
-      // Create metadata
-      const idPrivKey = this.$wallet.identityPrivKey
-      if (!idPrivKey) {
-        return
-      }
-      const acceptancePrice = this.relayData.inbox.acceptancePrice
-
-      this.$q.loading.show({
-        delay: 100,
-        message: this.$t('profileDialog.pushingProfile'),
-      })
-
+      this.updating = true
       try {
         await client.updateProfile(
-          idPrivKey,
-          this.relayData.profile,
-          acceptancePrice,
+          identity,
+          submitted.profile,
+          submitted.inbox.acceptancePrice,
         )
-        this.setRelayData(this.relayData)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        console.error(err)
-        // TODO: Move specialization down error displayer
-        if (err.response.status === 413) {
-          errorNotify(new Error(this.$t('profileDialog.avatarTooLarge')))
-          this.$q.loading.hide()
-          throw err
-        }
-        errorNotify(new Error(this.$t('profileDialog.unableContactRelay')))
-        throw err
+        if (!isCurrent()) return
+        this.setRelayData(submitted)
+        if (this.relayData === submitted) this.cancel()
+      } catch (error) {
+        if (!isCurrent()) return
+        const tooLarge =
+          axios.isAxiosError(error) && error.response?.status === 413
+        errorNotify(
+          new Error(
+            this.$t(
+              tooLarge
+                ? 'profileDialog.avatarTooLarge'
+                : 'profileDialog.unableContactRelay',
+            ),
+          ),
+        )
       } finally {
-        this.$q.loading.hide()
+        this.updating = false
       }
-      window.history.length > 1 ? this.$router.go(-1) : this.$router.push('/')
     },
     cancel() {
       window.history.length > 1 ? this.$router.go(-1) : this.$router.push('/')
@@ -139,7 +157,8 @@ export default defineComponent({
       return (
         currentProfile.name === this.name &&
         currentProfile.bio === this.bio &&
-        currentProfile.avatar === this.avatar
+        currentProfile.avatar === this.avatar &&
+        this.storedRelayData.inbox.acceptancePrice === this.acceptancePrice
       )
     },
   },

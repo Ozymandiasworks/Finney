@@ -1,4 +1,5 @@
 import type { MessageWrapper } from '../../types/messages'
+import { scopedRelayCursorPrefix } from './storage'
 
 interface MessageCursor {
   next(callback: (error?: unknown, key?: string, value?: string) => void): void
@@ -35,7 +36,12 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
   private read(): Promise<{ key?: string; value?: string }> {
     return new Promise((resolve, reject) => {
       this.assertReadAdmission?.()
-      this.cursor!.next((error, key, value) => {
+      const cursor = this.cursor
+      if (!cursor) {
+        reject(new Error('Message iterator is unavailable'))
+        return
+      }
+      cursor.next((error, key, value) => {
         if (error) {
           reject(new Error('Unable to read message iterator'))
           return
@@ -49,7 +55,8 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
     if (this.closed) {
       return
     }
-    if (!this.cursor) {
+    const cursor = this.cursor
+    if (!cursor) {
       this.closed = true
       return
     }
@@ -59,7 +66,7 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
     this.endRequested = true
     try {
       await new Promise<void>((resolve, reject) => {
-        this.cursor!.end(error => {
+        cursor.end(error => {
           if (error) {
             reject(new Error('Unable to end message iterator'))
             return
@@ -117,7 +124,11 @@ export class MessageIterator implements AsyncIterableIterator<MessageWrapper> {
           await this.finish()
           return { done: true, value: undefined }
         }
-        if (record.key === this.lastServerTimeKey) {
+        if (
+          record.key === this.lastServerTimeKey ||
+          (typeof record.key === 'string' &&
+            record.key.startsWith(scopedRelayCursorPrefix))
+        ) {
           continue
         }
         let message: MessageWrapper

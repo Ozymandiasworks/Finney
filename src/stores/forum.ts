@@ -1,13 +1,19 @@
 import assert from 'assert'
 import { defineStore } from 'pinia'
-import { indexBy, uniq } from 'ramda'
+import { uniq } from 'ramda'
 
 import { RegistryHandler } from 'src/cashweb/registry'
 import { Wallet } from 'src/cashweb/wallet'
 import { displayNetwork, registrys } from '../utils/constants'
 
 import { ForumMessage, ForumMessageEntry } from 'src/cashweb/types/forum'
-import { SortMode } from 'src/utils/sorting'
+import type { SortMode } from 'src/utils/sorting'
+import { sortModes } from 'src/utils/sorting'
+import { isPersistedForumMessage } from 'src/stores/forum-record'
+import {
+  InvalidSettingsRowError,
+  readSettingsRecord,
+} from 'src/stores/settings-record'
 
 export type MessageWithReplies = ForumMessage & {
   replies: MessageWithReplies[]
@@ -24,25 +30,86 @@ export interface State {
   voteThreshold: number
 }
 
+const owns = (record: object, key: string) =>
+  Object.prototype.hasOwnProperty.call(record, key)
+
+const defaultForumState = (): State => ({
+  messages: [],
+  index: Object.create(null),
+  topics: [],
+  selectedTopic: '',
+  sortMode: 'hot',
+  duration: 1000 * 60 * 60 * 24 * 7,
+  voteThreshold: 0,
+})
+
+function validForumRow(value: unknown): value is Partial<State> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const row = value as Record<string, unknown>
+  // Object.assign during publication would treat this own root key as a
+  // prototype setter, then omit it from the next serialized settings row.
+  if (owns(row, '__proto__')) return false
+  return (
+    (!('messages' in row) ||
+      (Array.isArray(row.messages) &&
+        row.messages.every(isPersistedForumMessage))) &&
+    (!('index' in row) ||
+      (row.index !== null &&
+        typeof row.index === 'object' &&
+        !Array.isArray(row.index) &&
+        Object.entries(row.index).every(
+          ([digest, message]) =>
+            isPersistedForumMessage(message) &&
+            message.payloadDigest === digest,
+        ))) &&
+    (!('topics' in row) ||
+      (Array.isArray(row.topics) &&
+        row.topics.every(topic => typeof topic === 'string'))) &&
+    (!('selectedTopic' in row) || typeof row.selectedTopic === 'string') &&
+    (!('sortMode' in row) || sortModes.includes(row.sortMode as SortMode)) &&
+    (!('duration' in row) ||
+      (typeof row.duration === 'number' && Number.isFinite(row.duration))) &&
+    (!('voteThreshold' in row) ||
+      (typeof row.voteThreshold === 'number' &&
+        Number.isFinite(row.voteThreshold)))
+  )
+}
+
+async function restoreForum(storage: Parameters<typeof readSettingsRecord>[0]) {
+  const bytes = await readSettingsRecord(storage, 'forum')
+  if (bytes === undefined) {
+    return { state: defaultForumState(), admission: 'missing' as const }
+  }
+  try {
+    const state: unknown = JSON.parse(bytes)
+    if (!validForumRow(state)) throw new InvalidSettingsRowError()
+    return {
+      state: {
+        ...defaultForumState(),
+        ...state,
+        index: Object.assign(
+          Object.create(null),
+          (state as Partial<State>).index ?? {},
+        ),
+      },
+      admission: 'valid' as const,
+    }
+  } catch {
+    throw new InvalidSettingsRowError()
+  }
+}
+
 export const useForumStore = defineStore('forum', {
-  state: (): State => ({
-    messages: [],
-    index: {},
-    topics: [],
-    selectedTopic: '',
-    sortMode: 'hot',
-    // 1 week
-    duration: 1000 * 60 * 60 * 24 * 7,
-    voteThreshold: 0,
-  }),
+  state: defaultForumState,
   getters: {
     getMessage(state) {
       return (messageDigest?: string) => {
-        console.log('messageDigest', messageDigest)
         if (!messageDigest) {
           return null
         }
-        return state.index[messageDigest]
+        return owns(state.index, messageDigest)
+          ? state.index[messageDigest]
+          : undefined
       }
     },
   },
@@ -58,19 +125,25 @@ export const useForumStore = defineStore('forum', {
     },
 
     setEntries(messages: ForumMessage[]) {
-      const newMessages = messages
-        .filter(m => !(m.payloadDigest in this.index))
-        .map(m => ({ ...m, replies: [] }))
-      this.messages.push(
-        ...newMessages.filter(m => !(m.payloadDigest in this.index)),
+      const additions = new Map<string, MessageWithReplies>()
+      for (const message of messages) {
+        if (!owns(this.index, message.payloadDigest)) {
+          additions.set(message.payloadDigest, { ...message, replies: [] })
+        }
+      }
+      this.messages.push(...additions.values())
+      this.index = Object.assign(
+        Object.create(null),
+        Object.fromEntries(
+          this.messages.map(message => [message.payloadDigest, message]),
+        ),
       )
-      this.index = indexBy(message => message.payloadDigest, this.messages)
       this.topics = uniq(messages.map(message => message.topic))
-      for (const message of newMessages) {
+      for (const message of additions.values()) {
         if (!message.parentDigest) {
           continue
         }
-        if (!(message.parentDigest in this.index)) {
+        if (!owns(this.index, message.parentDigest)) {
           continue
         }
         const replies = this.index[message.parentDigest]?.replies
@@ -78,13 +151,13 @@ export const useForumStore = defineStore('forum', {
           reply => reply.payloadDigest === message.payloadDigest,
         )
         if (found) {
-          return
+          continue
         }
         this.index[message.parentDigest]?.replies.push(message)
       }
     },
     setMessage(message: ForumMessage) {
-      if (message.payloadDigest in this.index) {
+      if (owns(this.index, message.payloadDigest)) {
         const oldMessage = this.index[message.payloadDigest]
         assert(oldMessage, 'Not possible, typescript hole')
         oldMessage.satoshis = message.satoshis
@@ -95,15 +168,19 @@ export const useForumStore = defineStore('forum', {
         return
       }
 
-      console.log('Saving specific message', message)
       const mesageWithReplies = { ...message, replies: [] }
       this.messages.push(mesageWithReplies)
-      this.index = indexBy(message => message.payloadDigest, this.messages)
+      this.index = Object.assign(
+        Object.create(null),
+        Object.fromEntries(
+          this.messages.map(message => [message.payloadDigest, message]),
+        ),
+      )
       this.topics = uniq(this.messages.map(message => message.topic))
       if (!mesageWithReplies.parentDigest) {
         return
       }
-      if (!(mesageWithReplies.parentDigest in this.index)) {
+      if (!owns(this.index, mesageWithReplies.parentDigest)) {
         return
       }
       const replies = this.index[mesageWithReplies.parentDigest]?.replies
@@ -129,9 +206,7 @@ export const useForumStore = defineStore('forum', {
         networkName: displayNetwork,
         registrys,
       })
-      console.log('fetching messages')
       const from = Date.now() - this.duration
-      console.log(from)
       const entries = await registry.getBroadcastMessages('', from)
       if (!entries) {
         return
@@ -156,14 +231,15 @@ export const useForumStore = defineStore('forum', {
         networkName: displayNetwork,
         registrys,
       })
-      console.log('fetching messages')
       const payloadDigest = await registry.createBroadcast(
         topic,
         [entry],
         satoshis,
         parentDigest,
       )
-      this.fetchMessage({ payloadDigest, wallet })
+      void this.fetchMessage({ payloadDigest, wallet }).catch(() => {
+        console.error('Unable to refresh the submitted forum message')
+      })
     },
     async fetchMessage({
       wallet,
@@ -177,10 +253,8 @@ export const useForumStore = defineStore('forum', {
         networkName: displayNetwork,
         registrys,
       })
-      console.log('fetching message', payloadDigest)
       const message = await registry.getBroadcastMessage(payloadDigest)
       if (!message) {
-        console.log('could not fetch message', payloadDigest)
         return
       }
       this.setMessage(message)
@@ -201,25 +275,17 @@ export const useForumStore = defineStore('forum', {
         networkName: displayNetwork,
         registrys,
       })
-      console.log('voting towards message', payloadDigest, satoshis)
       await registry.addOfferings(payloadDigest, satoshis)
       await this.fetchMessage({ payloadDigest, wallet })
     },
   },
   storage: {
-    save(storage, _mutation, state): void {
-      storage.put('forum', JSON.stringify(state))
+    save(storage, state): Promise<void> {
+      return storage.put('forum', JSON.stringify(state))
     },
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async restore(storage): Promise<Partial<State>> {
-      let forum = '{}'
-      try {
-        forum = await storage.get('forum')
-      } catch (err) {
-        //
-      }
-      const deserializedForum = JSON.parse(forum) as State
-      return deserializedForum
+      return (await restoreForum(storage)).state
     },
+    restoreWithAdmission: restoreForum,
   },
 })

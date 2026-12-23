@@ -2,6 +2,7 @@ import { PublicKey } from 'bitcore-lib-xec'
 import { defineStore } from 'pinia'
 
 import { useChatStore } from './chats'
+import { readSettingsRecord } from './settings-record'
 
 import { ReadOnlyRelayClient } from '../cashweb/relay'
 import {
@@ -17,7 +18,7 @@ import moment from 'moment'
 import { toAPIAddress, toDisplayAddress } from '../utils/address'
 import { mapObjIndexed } from 'ramda'
 import assert from 'assert'
-import { STORE_SCHEMA_VERSION } from 'src/boot/pinia'
+import { STORE_SCHEMA_VERSION } from 'src/utils/constants'
 import { markRaw } from 'vue'
 
 export const defaultRelayData: {
@@ -83,6 +84,20 @@ export const defaultContactsState = {
   updateInterval: defaultUpdateInterval,
 }
 
+function freshContactsState(): State {
+  return { ...defaultContactsState, contacts: {} }
+}
+
+function boundContactKey(
+  address: string,
+  publicKey: PublicKey,
+): PublicKey | null {
+  return publicKey.toAddress(displayNetwork).toCashAddress() ===
+    toDisplayAddress(address)
+    ? markRaw(publicKey)
+    : null
+}
+
 type RestorableContactState = {
   lastUpdateTime: number
   notify: boolean
@@ -107,16 +122,15 @@ export async function rehydrateContacts(
   contactState?: RestorableState,
 ): Promise<State> {
   if (!contactState) {
-    return defaultContactsState
+    return freshContactsState()
   }
 
   // This is currently a shim, we don't need any special rehydrate contact at this time.
-  const contacts: Record<string, ContactState | undefined> =
-    defaultContactsState.contacts
+  const contacts = freshContactsState().contacts
   for (const [address, contact] of Object.entries(
     contactState.contacts ?? {},
   )) {
-    assert(contact, 'Undefined contact?')
+    if (!contact || typeof contact !== 'object') continue
     const profile = contact?.profile
     try {
       contacts[address] = {
@@ -124,7 +138,7 @@ export async function rehydrateContacts(
         profile: {
           ...profile,
           pubKey: profile?.pubKey
-            ? markRaw(PublicKey.fromBuffer(profile.pubKey))
+            ? boundContactKey(address, PublicKey.fromBuffer(profile.pubKey))
             : null,
         },
       }
@@ -140,7 +154,7 @@ export async function rehydrateContacts(
 }
 
 export const useContactStore = defineStore('contacts', {
-  state: (): State => ({ ...defaultContactsState }),
+  state: freshContactsState,
   getters: {
     getNotify: state => (address: string) => {
       const apiAddress = toDisplayAddress(address)
@@ -233,23 +247,26 @@ export const useContactStore = defineStore('contacts', {
       address: string
       contact: Partial<ContactState>
     }) {
+      const apiAddress = toDisplayAddress(address)
+      const sourceKey = contact.profile?.pubKey
+      const publicKey = sourceKey
+        ? boundContactKey(apiAddress, sourceKey)
+        : null
+      if (sourceKey && !publicKey)
+        throw new Error('Contact key does not match its address')
       const fixedContact = {
         ...contact,
         profile: {
           name: contact.profile?.name ?? null,
           bio: contact.profile?.bio ?? null,
           avatar: contact.profile?.avatar ?? null,
-          pubKey: contact.profile?.pubKey
-            ? markRaw(contact.profile?.pubKey)
-            : null,
+          pubKey: publicKey,
         },
         lastUpdateTime: contact.lastUpdateTime ?? 0,
         notify: true,
-        relayURL: null,
+        relayURL: contact.relayURL ?? null,
         inbox: contact.inbox ?? { acceptancePrice: defaultAcceptancePrice },
       }
-      const apiAddress = toDisplayAddress(address)
-
       this.contacts[apiAddress] = fixedContact
     },
     setUpdateInterval(interval: number) {
@@ -352,7 +369,6 @@ export const useContactStore = defineStore('contacts', {
       if (this.isContact(address)) {
         return
       }
-      console.log('adding default contact', address)
       const contact = {
         ...pendingRelayData,
         profile: {
@@ -373,28 +389,38 @@ export const useContactStore = defineStore('contacts', {
       }
     },
     async refresh(address: string) {
-      // Make this generic over networks
-      const oldContactInfo = this.getContact(address)
+      const displayAddress = toDisplayAddress(address)
+      const oldContactInfo = this.contacts[displayAddress]
+      if (!oldContactInfo) return
       const updateInterval = this.updateInterval
       const now = moment()
       const lastUpdateTime = oldContactInfo.lastUpdateTime ?? 0
+      const profile = oldContactInfo.profile
+      const inbox = oldContactInfo.inbox
+      const isCurrent = () =>
+        this.contacts[displayAddress] === oldContactInfo &&
+        oldContactInfo.profile === profile &&
+        oldContactInfo.inbox === inbox
       const expired =
         lastUpdateTime &&
         moment(lastUpdateTime).add(updateInterval, 'milliseconds').isBefore(now)
-      const noPicture = oldContactInfo.profile && !oldContactInfo.profile.avatar
-      if (!expired && !noPicture) {
+      const needsFirstLookup =
+        !lastUpdateTime &&
+        oldContactInfo.profile &&
+        !oldContactInfo.profile.avatar
+      if (!expired && !needsFirstLookup) {
         // Short circuit if we already updated this contact recently.
         console.log('skipping contact update, checked recently')
         return
       }
-      console.log('Updating contact', address)
 
       // Get metadata
       try {
         const handler = new RegistryHandler({ networkName, registrys })
         const relayURL = await handler.getRelayUrl(address)
+        if (!isCurrent()) return
         if (!relayURL) {
-          throw new Error(`Unable to find relay url for ${address}`)
+          throw new Error('Unable to find contact relay URL')
         }
 
         const relayClient = new ReadOnlyRelayClient(
@@ -403,6 +429,7 @@ export const useContactStore = defineStore('contacts', {
           displayNetwork,
         )
         const relayData = await relayClient.getRelayData(address)
+        if (!isCurrent()) return
         this.updateContact({
           address,
           profile: {
@@ -411,13 +438,13 @@ export const useContactStore = defineStore('contacts', {
           },
           inbox: relayData.inbox,
         })
-      } catch (err) {
-        console.error(err)
+      } catch {
+        console.error('Unable to refresh contact')
       }
     },
   },
   storage: {
-    save(storage, _mutation, state): void {
+    save(storage, state): Promise<void> {
       const reducedState = {
         ...state,
         contacts: mapObjIndexed(contact => {
@@ -438,7 +465,7 @@ export const useContactStore = defineStore('contacts', {
           }
         }, state.contacts),
       }
-      storage.put(
+      return storage.put(
         'contacts',
         JSON.stringify(reducedState, (k, v) => {
           switch (k) {
@@ -454,23 +481,19 @@ export const useContactStore = defineStore('contacts', {
     },
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async restore(storage, metadata): Promise<Partial<State>> {
-      let contacts = '{}'
-      try {
-        contacts = await storage.get('contacts')
-      } catch (err) {
-        //
-      }
+      const contacts = (await readSettingsRecord(storage, 'contacts')) ?? '{}'
       const invalidStore =
         metadata.networkName !== displayNetwork ||
         metadata.version !== STORE_SCHEMA_VERSION
       if (invalidStore) {
-        return { ...defaultContactsState }
+        return freshContactsState()
       }
 
       const deserializedProfile = JSON.parse(contacts, (k, v) => {
         switch (k) {
           // Restore pubKey binary string to Uint8Array
           case 'pubKey': {
+            if (v === null) return undefined
             // pubKey will be an object if not processed via JSON.stringify replacer function
             const buf =
               typeof v != 'string'

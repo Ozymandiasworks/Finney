@@ -30,6 +30,14 @@
       </q-toolbar>
     </q-header>
 
+    <q-banner v-if="settingsBlocked" class="bg-negative text-white">
+      Topic settings could not be loaded. Changes to these settings are not
+      saved.
+      <template #action>
+        <q-btn flat label="Retry loading" @click="retryTopicSettings" />
+      </template>
+    </q-banner>
+
     <q-page-container>
       <q-page>
         <router-view />
@@ -37,13 +45,21 @@
     </q-page-container>
 
     <q-footer bordered v-show="$status.setup">
-      <topic-input @send-message="sendMessage" v-model:message="message" />
+      <topic-input
+        :key="draftGeneration"
+        @send-message="sendMessage"
+        :message="message"
+        @update:message="updateDraft"
+        :draft-generation="draftGeneration"
+        :sending="settingsBlocked || pendingDrafts.has(topic)"
+        :blocked="settingsBlocked"
+      />
     </q-footer>
   </div>
 </template>
 
 <script lang="ts">
-import { defineComponent, ref } from 'vue'
+import { computed, defineComponent, ref } from 'vue'
 import { RouteLocationNormalized, useRouter } from 'vue-router'
 
 import TopicInput from 'src/components/topic/TopicInput.vue'
@@ -56,7 +72,9 @@ import assert from 'assert'
 export default defineComponent({
   data() {
     return {
-      message: '',
+      drafts: new Map<string, { text: string }>(),
+      pendingDrafts: new Map<string, symbol>(),
+      draftGeneration: 0,
     }
   },
   props: {},
@@ -67,6 +85,7 @@ export default defineComponent({
   setup() {
     const router = useRouter()
     const topicsStore = useTopicStore()
+    const settingsAdmission = computed(() => topicsStore.settingsAdmission)
     const routeParams = router.currentRoute.value.params
     const topic = routeParams['topic']
     const showTopicDrawer = ref(false)
@@ -77,6 +96,13 @@ export default defineComponent({
     return {
       topic: ref(topic),
       putMessage: topicsStore.putMessage,
+      settingsAdmission,
+      settingsBlocked: computed(
+        () =>
+          settingsAdmission.value !== 'valid' &&
+          settingsAdmission.value !== 'missing',
+      ),
+      retryTopicSettings: topicsStore.retrySettingsRestore,
       showTopicDrawer,
       toggleTopicDrawer,
     }
@@ -91,37 +117,70 @@ export default defineComponent({
     this.topic = to.params.topic as string
     next()
   },
+  computed: {
+    draftOwner() {
+      const wallet = this.$wallet
+      return { wallet, binding: wallet.stampRestorationBinding }
+    },
+    message(): string {
+      return this.drafts.get(this.topic)?.text ?? ''
+    },
+  },
+  watch: {
+    settingsAdmission: {
+      handler() {
+        // A late input event from a blocked or replaced restore cannot become
+        // a draft after a separate Retry control reopens this settings row.
+        this.draftGeneration += 1
+      },
+      flush: 'sync',
+    },
+    draftOwner: {
+      handler() {
+        this.drafts.clear()
+        this.pendingDrafts.clear()
+      },
+      flush: 'sync',
+    },
+  },
   methods: {
+    updateDraft(text: string, generation: number) {
+      if (this.settingsBlocked || generation !== this.draftGeneration) return
+      if (text) this.drafts.set(this.topic, { text })
+      else this.drafts.delete(this.topic)
+    },
     async sendMessage(message: string) {
-      if (!message) {
-        // Don't send blank messages
+      const topic = this.topic
+      if (!message || this.settingsBlocked || this.pendingDrafts.has(topic))
         return
-      }
 
-      const entry = {
-        kind: 'post' as const,
-        message: message,
-      }
-
-      console.log('posting message', entry)
-      if (!entry) {
-        console.error('entry is null in CreatePost.vue post handler')
-        return
-      }
-
+      const owner = this.draftOwner
+      const draft = this.drafts.get(topic)
+      const attempt = Symbol()
+      this.pendingDrafts.set(topic, attempt)
+      const isCurrent = () =>
+        this.draftOwner === owner && this.pendingDrafts.get(topic) === attempt
       try {
         await this.putMessage({
-          wallet: this.$wallet,
-          entry,
-          topic: this.topic,
+          wallet: owner.wallet,
+          entry: { kind: 'post', message },
+          topic,
         })
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        errorNotify(err)
-        return
+        if (isCurrent() && this.drafts.get(topic) === draft) {
+          this.drafts.delete(topic)
+        }
+      } catch (error) {
+        if (isCurrent() && this.topic === topic) {
+          errorNotify(
+            error instanceof Error
+              ? error
+              : new Error('Unable to send topic message'),
+          )
+        }
+      } finally {
+        if (this.pendingDrafts.get(topic) === attempt)
+          this.pendingDrafts.delete(topic)
       }
-
-      this.message = ''
     },
     toggleSettingsDrawerOpen() {
       this.$emit('toggleMyDrawerOpen')

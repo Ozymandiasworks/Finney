@@ -43,6 +43,7 @@ export interface Message {
   items: Array<MessageItem>
   outpoints: Array<Utxo>
   senderAddress: string
+  destinationAddress?: string
 }
 
 export interface ReceivedStampPosition {
@@ -52,6 +53,7 @@ export interface ReceivedStampPosition {
 }
 
 export interface MessageWrapper {
+  reviewedEnvelope?: string
   receivedStampPositions?: ReceivedStampPosition[]
   message: Message
   index: string

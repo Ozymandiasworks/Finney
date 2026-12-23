@@ -1,5 +1,5 @@
 import { Address, crypto } from 'bitcore-lib-xec'
-import { colorSalt } from './constants'
+import { colorSalt, xecUnit } from './constants'
 
 export function formatBalance(balance: number) {
   const isNegative = balance < 0 ? '-' : ''
@@ -8,7 +8,7 @@ export function formatBalance(balance: number) {
     return isNegative + String(sats) + ' sats'
   }
 
-  return isNegative + (sats / 100).toFixed(2) + ' XEC'
+  return isNegative + (sats / 100).toFixed(2) + ' ' + xecUnit
 }
 
 export function addressColor(address: Address) {

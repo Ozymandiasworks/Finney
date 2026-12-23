@@ -1,4 +1,4 @@
-export {}
+import type { PaidSendRecordsBridge } from 'src/cashweb/relay/paid-send'
 
 export interface Badge {
   updateBadge: (increment: number) => void
@@ -13,5 +13,22 @@ declare global {
   interface Window {
     badge: Badge
     url: External
+    paidSendRecords?: PaidSendRecordsBridge
+    offlineReceiptOwner?: string
+    finneyReplyReview?: {
+      manageDrive(peer: string): Promise<'connected' | 'restored' | null>
+      owner: string
+      read: (peer: string) => Promise<{
+        txid: string
+        state: 'cancelled' | 'submitted' | 'confirmed' | 'submission-unknown'
+      } | null>
+    }
+    pairOfflineInbox?: (
+      file: File,
+      owner: string,
+      peer: string,
+      sha256: string,
+      role?: 'offline' | 'host',
+    ) => Promise<boolean>
   }
 }

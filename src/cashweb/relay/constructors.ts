@@ -73,6 +73,7 @@ export class MessageConstructor {
     return wallet.constructTransactionSet({
       addressGenerator: stampAddressGenerator,
       amount,
+      isStamp: true,
     })
   }
 

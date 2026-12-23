@@ -61,6 +61,7 @@
                 color="primary"
                 @click="previous()"
                 :label="$t('setup.back')"
+                :disable="walletCommitPending"
                 class="q-ml-sm"
               />
             </q-stepper-navigation>
@@ -76,20 +77,21 @@
 
 <script lang="ts">
 import assert from 'assert'
+import axios from 'axios'
 
-import { defineComponent } from 'vue'
+import { defineComponent, inject } from 'vue'
 import { QStepper } from 'quasar'
 
 import { HDPrivateKey } from 'bitcore-lib-xec'
 import { generateMnemonic } from 'bip39'
 
 import { RegistryHandler } from '../cashweb/registry'
-import pop from '../cashweb/pop'
-import { getRelayClient } from '../adapters/pinia-relay-adapter'
+import { ReadOnlyRelayClient } from '../cashweb/relay'
+import { legacyPaymentDisabledMessage } from '../cashweb/pop'
 import {
   defaultRelayUrl,
   defaultAvatars,
-  recomendedBalance,
+  displayNetwork,
   registrys,
   networkName,
 } from '../utils/constants'
@@ -106,10 +108,13 @@ import EulaStep from '../components/setup/EULAStep.vue'
 import WalletGenWorker from 'worker-loader!../workers/xpriv_generate'
 import { useRelayClientStore } from 'src/stores/relay-client'
 import { useWalletStore } from 'src/stores/wallet'
-import { useChatStore } from 'src/stores/chats'
+import { resetChatHistory, useChatStore } from 'src/stores/chats'
 import { useAppearanceStore } from 'src/stores/appearance'
 import { useProfileStore } from 'src/stores/my-profile'
 import { defaultRelayData, useContactStore } from 'src/stores/contacts'
+import { commitSettings } from 'src/stores/settings-batch'
+import { restoreProtectedPaidSendInputs } from 'src/adapters/desktop-paid-send'
+import type { State as ProfileState } from 'src/stores/my-profile'
 import { storeToRefs } from 'pinia'
 
 export default defineComponent({
@@ -122,27 +127,43 @@ export default defineComponent({
     const relayClient = useRelayClientStore()
     const chats = useChatStore()
     const wallet = useWalletStore()
-    const { balance, seedPhrase } = storeToRefs(wallet)
+    const { seedPhrase } = storeToRefs(wallet)
     const appearance = useAppearanceStore()
     const myProfile = useProfileStore()
     const contacts = useContactStore()
     const { updateInterval } = storeToRefs(contacts)
+    const commit = inject(commitSettings)
+    assert(commit, 'Settings persistence is unavailable')
     if (!wallet.seedPhrase) {
       wallet.setSeedPhrase(generateMnemonic())
     }
 
     return {
-      setRelayToken: relayClient.setToken,
-      resetChats: chats.reset,
       darkMode: appearance.setDarkMode,
       updateInterval: updateInterval,
-      setUpdateInterval: contacts.setUpdateInterval,
       seedPhrase: seedPhrase,
-      setRelayData: myProfile.setRelayData,
-      resetWallet: wallet.reset,
-      setXPrivKey: wallet.setXPrivKey,
-      setSeedPhrase: wallet.setSeedPhrase,
-      balance: balance,
+      beginWalletSetup: wallet.beginSetup,
+      stageWalletSetup: wallet.stageSetup,
+      persistWalletSetup: wallet.saveSettings,
+      commitSetup(
+        profile: ProfileState,
+        interval: number,
+        isCurrent: () => boolean,
+      ) {
+        return commit(
+          () => [
+            { store: chats, patch: () => resetChatHistory(chats.chats) },
+            {
+              store: relayClient,
+              patch: () => ({ token: LOCAL_DEVELOPMENT_TOKEN }),
+            },
+            { store: myProfile, patch: () => profile },
+            { store: contacts, patch: () => ({ updateInterval: interval }) },
+            { store: wallet, patch: () => ({ setupPending: false }) },
+          ],
+          isCurrent,
+        )
+      },
     }
   },
   data() {
@@ -151,6 +172,10 @@ export default defineComponent({
 
     return {
       step: 1,
+      walletSetupPending: false,
+      walletCommitPending: false,
+      walletSetupGeneration: Symbol(),
+      cancelWalletDerivation: undefined as (() => void) | undefined,
       accountData: {
         name: '',
         valid: false,
@@ -159,7 +184,6 @@ export default defineComponent({
       relayData: defaultRelayData,
       relayUrl: defaultRelayUrl,
       avatar: '',
-      seed: '',
       settings: {
         networking: {
           updateInterval: contacts.updateInterval / 1_000,
@@ -168,8 +192,24 @@ export default defineComponent({
     }
   },
   emits: ['setupCompleted', 'toggleMyDrawerOpen'],
+  watch: {
+    step: {
+      handler() {
+        this.walletSetupGeneration = Symbol()
+        this.cancelWalletDerivation?.()
+      },
+      flush: 'sync',
+    },
+  },
+  beforeRouteLeave() {
+    return !this.walletCommitPending
+  },
+  beforeUnmount() {
+    this.walletSetupGeneration = Symbol()
+    this.cancelWalletDerivation?.()
+  },
   methods: {
-    selectRandomAvatar() {
+    selectRandomAvatar(isCurrent: () => boolean) {
       const avatarName =
         defaultAvatars[Math.floor(Math.random() * defaultAvatars.length)]
       const toDataURL = (callback: (dataURL: string) => void) => {
@@ -187,275 +227,242 @@ export default defineComponent({
         img.src = require(`../assets/avatars/${avatarName}`)
       }
       toDataURL((dataUrl: string) => {
-        this.avatar = dataUrl
+        if (isCurrent()) this.avatar = dataUrl
       })
     },
-    newWallet() {
-      this.resetWallet()
-      this.$wallet.clearUtxos()
-
-      this.$q.loading.show({
+    async newWallet() {
+      const seed = this.accountData.seed
+      assert(seed, 'Missing seed phrase')
+      const wallet = this.$wallet
+      const binding = wallet.stampRestorationBinding
+      const generation = this.walletSetupGeneration
+      const route = this.$route
+      const ownsDerivation = (expectedBinding = binding) =>
+        this.step === 2 &&
+        this.walletSetupGeneration === generation &&
+        this.$route === route &&
+        this.$wallet === wallet &&
+        wallet.stampRestorationBinding === expectedBinding &&
+        this.accountData.seed === seed
+      const canceled = Symbol()
+      const worker = new WalletGenWorker()
+      const hideLoading = this.$q.loading.show({
+        group: 'wallet-derivation',
         delay: 100,
         message: this.$t('setup.generatingWallet'),
       })
-      return new Promise<void>((resolve, reject) => {
-        // Setup worker
-        // TODO: What was the point of doing this in a worker?
-        const worker = new WalletGenWorker()
-        worker.onmessage = async event => {
-          try {
-            // Prepare wallet
-            const xPrivKeyObj = event.data
-            const xPrivKey = HDPrivateKey.fromObject(xPrivKeyObj)
-            // TODO: We should not have to update two places.
-            this.setXPrivKey(xPrivKey)
-            this.$wallet.setXPrivKey(xPrivKey)
-
-            this.$q.loading.hide()
-            resolve()
-          } catch (err) {
-            reject(err)
+      try {
+        const workerKey = await new Promise<unknown>((resolve, reject) => {
+          this.cancelWalletDerivation = () => resolve(canceled)
+          const fail = () => reject(new Error('Unable to derive wallet key'))
+          worker.onerror = fail
+          worker.onmessageerror = fail
+          worker.onmessage = ({ data }) => {
+            if (data?.status === 'ready') resolve(data.key)
+            else fail()
           }
+          worker.postMessage(seed)
+        })
+        if (workerKey === canceled || !ownsDerivation()) return false
+        const xPrivKey = HDPrivateKey.fromObject(workerKey)
+        this.walletCommitPending = true
+        try {
+          this.beginWalletSetup()
+          await this.persistWalletSetup()
+          if (!ownsDerivation()) return false
+          const clearing = wallet.clearUtxos()
+          const clearingBinding = wallet.stampRestorationBinding
+          await clearing
+          if (!ownsDerivation(clearingBinding)) return false
+          this.stageWalletSetup(xPrivKey, seed)
+          await this.persistWalletSetup()
+          if (!ownsDerivation(clearingBinding)) return false
+          void wallet.setXPrivKey(xPrivKey).catch(() => {
+            console.error('Unable to initialize staged wallet')
+          })
+          return true
+        } finally {
+          this.walletCommitPending = false
         }
-        assert(
-          this.accountData.seed,
-          'Missing seed phrase? State ordering issue?',
-        )
-        this.seed = this.accountData.seed
-        this.setSeedPhrase(this.seed)
-        worker.postMessage(this.seed)
-      })
+      } finally {
+        this.cancelWalletDerivation = undefined
+        worker.terminate()
+        hideLoading()
+      }
     },
-    async setupRelayData() {
-      // Set profile
+    async setupRelayData(isCurrent: () => boolean) {
+      const wallet = this.$wallet
+      const binding = wallet.stampRestorationBinding
+      const ownsLookup = () =>
+        isCurrent() &&
+        this.$wallet === wallet &&
+        wallet.stampRestorationBinding === binding
+      const idAddress = wallet.myAddress?.toCashAddress()
+      assert(idAddress, 'Wallet address is unavailable during setup')
       const ksHandler = new RegistryHandler({
-        wallet: this.$wallet,
-        registrys: registrys,
+        wallet,
+        registrys,
         networkName,
       })
-      const idAddress = this.$wallet.myAddress?.toCashAddress() ?? ''
-
-      // Check for existing metadata
-      this.$q.loading.show({
+      const loading = this.$q.loading.show({
+        group: 'setup-relay-profile',
         delay: 100,
         message: this.$t('setup.searchingExistingMetaData'),
       })
-
-      // Try find relay URL on registry
       try {
-        const foundRelayUrl = await ksHandler.getRelayUrl(idAddress)
-        this.relayUrl = foundRelayUrl ?? defaultRelayUrl
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        // No URL found
-        if (err.response && err.response.status === 404) {
-          this.relayUrl = defaultRelayUrl
-          const stepper = this.$refs.stepper as QStepper
-          stepper.next()
-        } else {
-          const registryErr = new Error(this.$t('setup.errorContactRegistry'))
-          errorNotify(registryErr)
-        }
-      } finally {
-        this.$q.loading.hide()
-      }
-
-      // Check for existing metadata
-      this.$q.loading.show({
-        delay: 100,
-        message: this.$t('setup.searchingRelay'),
-      })
-      // Get profile from relay server
-      // We do this first to prevent uploading broken URL to registry
-      const { client: relayClient } = await getRelayClient({
-        relayUrl: this.relayUrl,
-        wallet: this.$wallet,
-      })
-      try {
-        this.relayData = await relayClient.getRelayData(idAddress)
-        return
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        this.relayData = {
-          ...defaultRelayData,
-          profile: {
-            ...defaultRelayData.profile,
-            name: this.accountData.name || 'Finney User',
-            avatar: this.avatar,
-          },
-        }
-        if (!err.response) {
-          this.$q.loading.hide()
-          // Relay URL malformed
-          errorNotify(new Error(this.$t('setup.networkErrorRelayDied')))
-          throw err
-        }
-      } finally {
-        this.$q.loading.hide()
-      }
-    },
-    async setUpRegistry() {
-      // Set profile
-      const ksHandler = new RegistryHandler({
-        wallet: this.$wallet,
-        networkName,
-        registrys: registrys,
-      })
-
-      try {
-        this.$q.loading.show({
-          delay: 100,
-          message: this.$t('setup.uploadingMetaData'),
-        })
-        const idPrivKey = this.$wallet.identityPrivKey
-
-        assert(idPrivKey, 'Wallet not initialized')
-
-        console.log('Updating registry metadata')
-        await ksHandler.updateKeyMetadata(this.relayUrl, idPrivKey)
-        console.log('Metadata updated')
-
-        this.$q.loading.hide()
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        errorNotify(err)
-        throw err
-      } finally {
-        this.$q.loading.hide()
-      }
-    },
-    async setupRelay() {
-      const { client: relayClient } = await getRelayClient({
-        relayUrl: this.relayUrl,
-        wallet: this.$wallet,
-      })
-
-      // Set filter
-      this.$q.loading.show({
-        delay: 100,
-        message: this.$t('setup.requestingPayment'),
-      })
-
-      const idAddress = this.$wallet.myAddress
-      assert(idAddress, 'idAddress should be defined at this point')
-
-      if (isLocalDevelopmentUrl(this.relayUrl)) {
-        // The localhost relay is an in-memory development service. Do not spend
-        // XEC merely to authorize a local protocol test. Message stamps remain
-        // part of actual messages and are tested separately.
-        relayClient.setToken(LOCAL_DEVELOPMENT_TOKEN)
-        this.setRelayToken(LOCAL_DEVELOPMENT_TOKEN)
-        this.$relayClient.setToken(LOCAL_DEVELOPMENT_TOKEN)
-      } else {
-        // We might have spent our only UTXO above, so this will possibly take a few tries.
-        let triesLeft = 3
-        while (triesLeft > 0) {
-          try {
-            const relayPaymentRequest = await relayClient.profilePaymentRequest(
-              idAddress.toCashAddress().toString(),
-            )
-            assert(
-              relayPaymentRequest,
-              'relayPaymentRequest should be defined at this point',
-            )
-            // Send payment
-            this.$q.loading.show({
-              delay: 100,
-              message: this.$t('setup.sendingPayment'),
-            })
-
-            console.log('Constructing relay payment transaction')
-            // Get token from relay server
-            const { paymentUrl, payment, usedUtxos } =
-              await pop.constructPaymentTransaction(
-                this.$wallet,
-                relayPaymentRequest.paymentDetails,
-              )
-
-            const paymentUrlFull = new URL(paymentUrl, this.relayUrl)
-            console.log('Sending relay profile payment to', paymentUrlFull.href)
-            try {
-              const { token } = await pop.sendPayment(
-                paymentUrlFull.href,
-                payment,
-              )
-              relayClient.setToken(token)
-              this.setRelayToken(token)
-              this.$relayClient.setToken(token)
-            } catch (err) {
-              console.log('Relay payment failed')
-              this.$wallet.fixUtxos(usedUtxos)
-              throw err
-            }
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          } catch (err: any) {
-            // TODO: errors should not be stringly typed. Fix this
-            // later. Also retry here should be more explicit. This is
-            // basically so that things work when the person only had one UTXO to begin with.
-            if (err.message === 'insufficient funds') {
-              console.log('insufficient funds')
-              triesLeft--
-              await new Promise<void>(resolve => {
-                setTimeout(() => resolve(), 1000)
-              })
-              continue
-            }
-            console.log(err)
-            throw err
-          } finally {
-            this.$q.loading.hide()
+        let relayUrl = defaultRelayUrl
+        try {
+          relayUrl = (await ksHandler.getRelayUrl(idAddress)) ?? defaultRelayUrl
+        } catch (error) {
+          if (!ownsLookup()) return false
+          if (!axios.isAxiosError(error) || error.response?.status !== 404) {
+            throw new Error(this.$t('setup.errorContactRegistry'))
           }
-          // We succeeded
-          break
         }
-      }
+        if (!ownsLookup()) return false
 
-      // Create metadata
-      const idPrivKey = this.$wallet.identityPrivKey
-      assert(idPrivKey, 'idPrivKey should be defined at this point')
-
-      const acceptancePrice = this.relayData.inbox.acceptancePrice
-
-      this.$q.loading.show({
-        delay: 100,
-        message: this.$t('setup.openingInbox'),
-      })
-
-      try {
-        await this.$relayClient.updateProfile(
-          idPrivKey,
-          this.relayData.profile,
-          acceptancePrice,
+        loading({ message: this.$t('setup.searchingRelay') })
+        const relay = new ReadOnlyRelayClient(
+          relayUrl,
+          networkName,
+          displayNetwork,
         )
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        console.error(err)
-        this.$q.loading.hide()
-        // TODO: ProfileDialog uses different localization for no particular reason.
-        // TODO: move specialization down to errorNotify
-        if (err.response?.status === 413) {
-          errorNotify(new Error(this.$t('setup.profileImageLargeError')))
-          throw err
+        let relayData
+        try {
+          relayData = await relay.getRelayData(idAddress)
+        } catch (error) {
+          if (!ownsLookup()) return false
+          if (!axios.isAxiosError(error) || !error.response) {
+            throw new Error(this.$t('setup.networkErrorRelayDied'))
+          }
+          if (error.response.status !== 404) {
+            throw new Error(this.$t('setup.networkErrorRelayUnexpected'))
+          }
+          relayData = {
+            ...defaultRelayData,
+            profile: {
+              ...defaultRelayData.profile,
+              name: this.accountData.name || 'Finney User',
+              avatar: this.avatar,
+            },
+          }
         }
-        errorNotify(new Error(this.$t('setup.networkErrorRelayUnexpected')))
-        throw err
+        if (!ownsLookup()) return false
+        this.relayUrl = relayUrl
+        this.relayData = relayData
+        return true
       } finally {
-        this.$q.loading.hide()
+        loading()
       }
-      // Apply locally
-      this.setRelayData(this.relayData)
-      this.setSeedPhrase(this.seed)
     },
     async setupSettings() {
-      // Reset all messaging
-      await this.resetChats()
-      await this.setUpRegistry()
-      await this.setupRelay()
-      await this.setUpdateInterval(
-        this.settings.networking.updateInterval * 1_000,
-      )
-      await this.$emit('setupCompleted')
+      if (this.walletSetupPending || this.step !== 3) return false
+
+      const wallet = this.$wallet
+      const binding = wallet.stampRestorationBinding
+      const identity = wallet.identityPrivKey
+      const relay = this.$relayClient
+      const token = relay.token
+      const relayUrl = this.relayUrl
+      const route = this.$route
+      const generation = this.walletSetupGeneration
+      const profile = {
+        profile: { ...this.relayData.profile },
+        inbox: { ...this.relayData.inbox },
+      }
+      const interval = this.settings.networking.updateInterval * 1_000
+      const isCurrent = () =>
+        this.step === 3 &&
+        this.walletSetupGeneration === generation &&
+        this.$route === route &&
+        this.$wallet === wallet &&
+        wallet.stampRestorationBinding === binding &&
+        wallet.identityPrivKey === identity &&
+        this.$relayClient === relay &&
+        this.relayUrl === relayUrl &&
+        relay.url === relayUrl
+      const ownsRequest = () => isCurrent() && relay.token === token
+
+      if (
+        !isLocalDevelopmentUrl(relayUrl) ||
+        !registrys.every(isLocalDevelopmentUrl)
+      ) {
+        throw new Error(legacyPaymentDisabledMessage)
+      }
+      if (!identity || relay.url !== relayUrl || !LOCAL_DEVELOPMENT_TOKEN) {
+        throw new Error(this.$t('setup.networkErrorRelayUnexpected'))
+      }
+
+      this.walletSetupPending = true
+      const loading = this.$q.loading.show({
+        group: 'setup-finalization',
+        delay: 100,
+        message: this.$t('setup.uploadingMetaData'),
+      })
+      try {
+        if (window.paidSendRecords) {
+          await restoreProtectedPaidSendInputs(
+            window.paidSendRecords,
+            wallet,
+            networkName,
+            relayUrl,
+          )
+          if (!ownsRequest()) return false
+        }
+        const registry = new RegistryHandler({ wallet, networkName, registrys })
+        try {
+          await registry.updateKeyMetadata(relayUrl, identity)
+        } catch {
+          if (!ownsRequest()) return false
+          throw new Error(this.$t('setup.errorContactRegistry'))
+        }
+        if (!ownsRequest()) return false
+
+        loading({ message: this.$t('setup.openingInbox') })
+        try {
+          await relay.updateProfile(
+            identity,
+            profile.profile,
+            profile.inbox.acceptancePrice,
+            'local-development',
+          )
+        } catch (error) {
+          if (!ownsRequest()) return false
+          const tooLarge =
+            axios.isAxiosError(error) && error.response?.status === 413
+          throw new Error(
+            this.$t(
+              tooLarge
+                ? 'setup.profileImageLargeError'
+                : 'setup.networkErrorRelayUnexpected',
+            ),
+          )
+        }
+        if (!ownsRequest()) return false
+
+        this.walletCommitPending = true
+        try {
+          try {
+            if (!(await this.commitSetup(profile, interval, ownsRequest))) {
+              return false
+            }
+          } catch {
+            throw new Error('Unable to save setup settings')
+          }
+          if (!ownsRequest()) return false
+          relay.setToken(LOCAL_DEVELOPMENT_TOKEN)
+          this.$emit('setupCompleted')
+        } finally {
+          this.walletCommitPending = false
+        }
+        if (isCurrent()) await this.$router.push('/')
+        return true
+      } finally {
+        this.walletSetupPending = false
+        loading()
+      }
     },
+
     next() {
       const stepper = this.$refs.stepper as QStepper
 
@@ -463,50 +470,59 @@ export default defineComponent({
         case 1:
           stepper.next()
           break
-        case 2:
-          this.selectRandomAvatar()
-          this.newWallet()
-            .then(() => this.setupRelayData())
-            .then(() => stepper.next())
-            .catch(err => errorNotify(err))
+        case 2: {
+          if (this.walletSetupPending) break
+          this.walletSetupPending = true
+          const generation = this.walletSetupGeneration
+          const route = this.$route
+          const isCurrent = () =>
+            this.step === 2 &&
+            this.walletSetupGeneration === generation &&
+            this.$route === route
+          Promise.resolve()
+            .then(async () => {
+              if (!isCurrent()) return
+              this.selectRandomAvatar(isCurrent)
+              if (!(await this.newWallet()) || !isCurrent()) return
+              if ((await this.setupRelayData(isCurrent)) && isCurrent())
+                stepper.next()
+            })
+            .catch(err => {
+              if (isCurrent()) errorNotify(err)
+            })
+            .finally(() => {
+              this.walletSetupPending = false
+            })
           break
+        }
         case 3:
-          this.setupSettings()
-            .then(() => this.$router.push('/'))
-            .catch(err => errorNotify(err))
+          void this.setupSettings().catch(error => errorNotify(error))
           break
       }
     },
     previous() {
+      if (this.walletCommitPending) return
       const stepper = this.$refs.stepper as QStepper
       stepper.previous()
     },
   },
   computed: {
     forwardEnabled() {
-      // The EULA is entirely local. Do not make the Agree button depend on
-      // Chronik/network availability. Wallet-dependent setup steps still fail
-      // closed until the indexer connection is available.
-      if (this.step === 1) {
-        return true
-      }
-
-      // Account creation/import is local cryptographic work. Do not block the
-      // public-name/seed step on Chronik availability. Network readiness is
-      // required only once setup reaches network-dependent work.
-      if (this.step >= 3 && !this.$indexer.connected) {
-        return false
-      }
-
-      console.log('isWalletValid', this.isWalletValid)
-      console.log('isWalletSufficient', this.isWalletSufficient)
-      console.log('isRelayValid', this.isRelayValid)
-
       switch (this.step) {
         case 2:
-          return this.isWalletValid
+          return !this.walletSetupPending && this.isWalletValid
         case 3:
-          return this.isRelayValid && this.isWalletSufficient
+          // The testnet inbox and registry run locally. Finishing setup can
+          // persist the derived identity while its first chain sync is pending.
+          return (
+            !this.walletSetupPending &&
+            this.isRelayValid &&
+            (this.$indexer.connected ||
+              (networkName === 'testnet' &&
+                this.isWalletValid &&
+                !!this.$wallet.identityPrivKey &&
+                !!this.$wallet.displayAddress?.startsWith('ectest:')))
+          )
         default:
           return true
       }
@@ -515,20 +531,11 @@ export default defineComponent({
       return this.accountData.valid
     },
     isRelayValid(): boolean {
-      console.log('name', this.relayData.profile.name)
-      console.log('avatar', !!this.relayData.profile.avatar)
-      console.log('price', this.relayData.inbox.acceptancePrice)
       return !!(
         this.relayData.profile.name &&
         this.relayData.profile.avatar &&
         this.relayData.inbox.acceptancePrice
       )
-    },
-    isWalletSufficient() {
-      if (isLocalDevelopmentUrl(this.relayUrl)) {
-        return true
-      }
-      return !!this.balance && this.balance >= recomendedBalance
     },
     nextButtonLabel(): string {
       switch (this.step) {

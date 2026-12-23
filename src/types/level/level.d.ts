@@ -14,12 +14,15 @@ declare module 'level' {
 
   export class LevelDB {
     put(key: string, value: string): Promise<void>
-    batch(operations: LevelDBBatchOperation[]): Promise<void>
+    batch(
+      operations: LevelDBBatchOperation[],
+      options?: { sync?: boolean },
+    ): Promise<void>
     get(key: string): Promise<string>
-    del(key: string): Promise<void>
+    del(key: string, options?: { sync?: boolean }): Promise<void>
 
     close(): Promise<void>
-    clear(): Promise<void>
+    clear(options?: { lt?: string; gt?: string }): Promise<void>
     iterator(options: Record<string, unknown>): LevelDBIterator
   }
 

@@ -30,6 +30,7 @@ export type ReceivedMessage = {
 }
 
 export type ReceivedMessageWrapper = {
+  reviewedEnvelope?: string
   outbound: boolean
   senderAddress: string
   copartyAddress: string

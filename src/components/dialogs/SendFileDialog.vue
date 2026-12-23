@@ -52,10 +52,11 @@
 </template>
 
 <script lang="ts">
-import assert from 'assert'
 import { defineComponent } from 'vue'
 
 import { useChatStore } from 'src/stores/chats'
+import { isImageContentType, maxChatImageBytes } from 'src/cashweb/relay/images'
+import { errorNotify } from 'src/utils/notifications'
 
 export default defineComponent({
   setup() {
@@ -78,7 +79,7 @@ export default defineComponent({
     return {
       caption: '',
       filePath: null as File | null,
-      image: null as string | ArrayBuffer | null,
+      image: null as string | null,
     }
   },
   created() {
@@ -89,11 +90,9 @@ export default defineComponent({
   methods: {
     async sendImage() {
       if (!this.image) {
-        console.error('Attempting to send null image', this.image)
         return
       }
       const stampAmount = this.getStampAmount(this.address)
-      assert(typeof this.image === 'string', 'image not properly a string?')
       await this.$relayClient.sendImage({
         address: this.address,
         image: this.image,
@@ -104,15 +103,33 @@ export default defineComponent({
   },
   watch: {
     filePath(val) {
-      // TODO: Check it's an image
-      if (val == null) {
+      this.image = null
+      if (val == null) return
+      if (
+        !isImageContentType(val.type) ||
+        val.size === 0 ||
+        val.size > maxChatImageBytes
+      ) {
+        errorNotify(
+          new Error(
+            this.$t('sendFileDialog.imageLimit', {
+              maxSize: maxChatImageBytes / (1024 * 1024),
+            }),
+          ),
+        )
         return
       }
       const reader = new FileReader()
-      reader.readAsDataURL(val)
-      reader.onload = evt => {
-        this.image = evt.target?.result ?? null
+      reader.onload = () => {
+        if (this.filePath === val && typeof reader.result === 'string') {
+          this.image = reader.result
+        }
       }
+      reader.onerror = () => {
+        if (this.filePath === val)
+          errorNotify(new Error(this.$t('sendFileDialog.imageReadFailed')))
+      }
+      reader.readAsDataURL(val)
     },
   },
 })

@@ -1,9 +1,13 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { defaultRelayUrl, chronikServers } from '../utils/constants'
+import {
+  defaultRelayUrl,
+  chronikServers,
+  networkName,
+} from '../utils/constants'
 import { Wallet } from '../cashweb/wallet'
 import { getRelayClient } from '../adapters/pinia-relay-adapter'
-import { store as levelDbUtxoStore } from '../adapters/level-utxo-store'
+import { getLevelUtxoStore } from '../adapters/level-utxo-store'
 import { boot } from 'quasar/wrappers'
 import { Utxo, UtxoId } from 'src/cashweb/types/utxo'
 import { reactive } from 'vue'
@@ -76,8 +80,8 @@ function createAndBindNewIndexerClient({
   }
 }
 
-async function getWalletClient() {
-  const utxoStore = await levelDbUtxoStore
+export async function getWalletClient() {
+  const utxoStore = await getLevelUtxoStore()
   const wallet = useWalletStore()
   // FIXME: This shouldn't be necessary, but the GUI needs real time
   // balance updates. In the future, we should just aggregate a total over time here.
@@ -88,9 +92,13 @@ async function getWalletClient() {
       })
     },
     settleReceivedOutputs(outputs, isWalletCurrent) {
-      return utxoStore.settleReceivedOutputs(outputs, isWalletCurrent, delta => {
-        wallet.$patch(state => projectOrdinaryScriptDelta(state, delta))
-      })
+      return utxoStore.settleReceivedOutputs(
+        outputs,
+        isWalletCurrent,
+        delta => {
+          wallet.$patch(state => projectOrdinaryScriptDelta(state, delta))
+        },
+      )
     },
     getById(id: UtxoId) {
       return utxoStore.getById(id)
@@ -99,8 +107,8 @@ async function getWalletClient() {
       wallet.removeUTXO(id)
       return utxoStore.deleteById(id)
     },
-    deleteByIdWithReceipt(id: UtxoId) {
-      const admission = utxoStore.deleteByIdWithReceipt(id)
+    deleteByIdWithReceipt(id: UtxoId, options) {
+      const admission = utxoStore.deleteByIdWithReceipt(id, options)
       try {
         wallet.$patch(state =>
           projectOrdinaryScriptDelta(state, { added: [], removed: [id] }),
@@ -123,6 +131,22 @@ async function getWalletClient() {
     getUtxoMap() {
       return utxoStore.getUtxoMap()
     },
+    getSpendableUtxos(candidates) {
+      return utxoStore.getSpendableUtxos(candidates)
+    },
+    claimForwardingInputs(ids, isCurrent, transactionId) {
+      return utxoStore.claimForwardingInputs(ids, isCurrent, transactionId)
+    },
+    reservePaidSendInputs(operation, outputs, isCurrent) {
+      return utxoStore.reservePaidSendInputs(operation, outputs, isCurrent)
+    },
+    releaseUnsubmittedPaidSendInputs(operation, ids, isCurrent) {
+      return utxoStore.releaseUnsubmittedPaidSendInputs(
+        operation,
+        ids,
+        isCurrent,
+      )
+    },
     utxosIter() {
       return utxoStore.utxosIter()
     },
@@ -134,7 +158,7 @@ async function getWalletClient() {
     },
   }
 
-  return new Wallet(storageAdapter)
+  return new Wallet(storageAdapter, { networkName })
 }
 
 export default boot(async ({ app }) => {
@@ -158,11 +182,9 @@ export default boot(async ({ app }) => {
   // Check if setup was finished.
   // TODO: There should be a better way to do this.
   const profile = profileStore.profile
-  console.log('profile.name', profile.name)
-  status.setup = !!xPrivKey && !!profile.name
-  if (xPrivKey && profile.name) {
+  status.setup = !!xPrivKey && !!profile.name && !walletStore.setupPending
+  if (xPrivKey && status.setup) {
     wallet.setXPrivKey(xPrivKey)
-    status.setup = true
   }
   const { client: relayClient, observables: relayObservables } =
     await getRelayClient({
@@ -205,4 +227,5 @@ export default boot(async ({ app }) => {
   app.config.globalProperties.$relayClient = useRelayClient(relayClient)
   app.config.globalProperties.$relay = relayObservables
   app.config.globalProperties.$status = status
+  if (status.setup && token) relayClient.schedulePaidSendRecovery()
 })

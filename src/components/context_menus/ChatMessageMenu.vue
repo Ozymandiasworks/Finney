@@ -22,7 +22,9 @@
         <q-item-section>Stamp Transaction</q-item-section>
       </q-item>
       <q-item
-        :v-if="index && payloadDigest"
+        v-if="
+          message.outbound && message.status === 'send-failed-before-payment'
+        "
         clickable
         v-close-popup
         @click="resend"
@@ -102,6 +104,11 @@ export default defineComponent({
       return this.$relayClient.sendImage(args)
     },
     resend() {
+      if (
+        !this.message.outbound ||
+        this.message.status !== 'send-failed-before-payment'
+      )
+        return
       this.deleteMessage({
         address: this.address,
         payloadDigest: this.payloadDigest,

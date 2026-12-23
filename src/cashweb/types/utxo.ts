@@ -8,6 +8,7 @@ export interface Utxo {
   outputIndex: number
   type: string
   frozen?: boolean
+  paidSendReservation?: string
 }
 
 export type UtxoId = string

@@ -1,4 +1,6 @@
 import type { Utxo } from '../../types/utxo'
+import { calcUtxoId } from '../helpers'
+import { isPaidSendReservation } from './storage'
 
 interface OutpointCursor {
   next(callback: (error?: unknown, key?: string, value?: string) => void): void
@@ -22,6 +24,8 @@ export class OutpointIterator implements AsyncIterableIterator<Utxo> {
     db: OutpointDatabase,
     onlyFrozen = false,
     private readonly assertReadAdmission?: () => void,
+    private readonly requireKeyBinding = false,
+    private readonly includePaidSendReservations = false,
   ) {
     this.db = db
     this.onlyFrozen = onlyFrozen
@@ -30,7 +34,12 @@ export class OutpointIterator implements AsyncIterableIterator<Utxo> {
   private read(): Promise<{ key?: string; value?: string }> {
     return new Promise((resolve, reject) => {
       this.assertReadAdmission?.()
-      this.cursor!.next((error, key, value) => {
+      const cursor = this.cursor
+      if (!cursor) {
+        reject(new Error('Outpoint iterator is unavailable'))
+        return
+      }
+      cursor.next((error, key, value) => {
         if (error) {
           reject(new Error('Unable to read outpoint iterator'))
           return
@@ -44,7 +53,8 @@ export class OutpointIterator implements AsyncIterableIterator<Utxo> {
     if (this.closed) {
       return
     }
-    if (!this.cursor) {
+    const cursor = this.cursor
+    if (!cursor) {
       this.closed = true
       return
     }
@@ -54,7 +64,7 @@ export class OutpointIterator implements AsyncIterableIterator<Utxo> {
     this.endRequested = true
     try {
       await new Promise<void>((resolve, reject) => {
-        this.cursor!.end(error => {
+        cursor.end(error => {
           if (error) {
             reject(new Error('Unable to end outpoint iterator'))
             return
@@ -125,10 +135,28 @@ export class OutpointIterator implements AsyncIterableIterator<Utxo> {
         } catch {
           return await this.fail('Invalid stored outpoint')
         }
-        if (!this.onlyFrozen && outpoint.frozen) {
-          continue
+        if (
+          this.requireKeyBinding &&
+          (typeof outpoint.txId !== 'string' ||
+            outpoint.txId.length === 0 ||
+            !Number.isInteger(outpoint.outputIndex) ||
+            outpoint.outputIndex < 0 ||
+            outpoint.outputIndex > 0xffffffff ||
+            !Number.isSafeInteger(outpoint.satoshis) ||
+            outpoint.satoshis < 0 ||
+            (outpoint.frozen !== undefined &&
+              typeof outpoint.frozen !== 'boolean') ||
+            (outpoint.paidSendReservation !== undefined &&
+              (!isPaidSendReservation(outpoint.paidSendReservation) ||
+                outpoint.frozen !== true)) ||
+            calcUtxoId(outpoint) !== record.key)
+        ) {
+          return await this.fail('Invalid stored outpoint identity or amount')
         }
-        if (this.onlyFrozen && !outpoint.frozen) {
+        if (
+          this.onlyFrozen !== Boolean(outpoint.frozen) &&
+          !(this.includePaidSendReservations && outpoint.paidSendReservation)
+        ) {
           continue
         }
         return { done: false, value: outpoint }

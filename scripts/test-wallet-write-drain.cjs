@@ -595,9 +595,10 @@ const tests = [
         patch(c, db, method, () => () => Promise.reject(method === 'get' ? null : undefined))
       }
     } })
-    let held
+    const readGate = deferred()
     await withStore('W12-pending', async c => {
       const opening = c.open()
+      const held = await bounded(readGate.promise)
       await bounded(held.entered)
       for (const action of [() => c.store.put(value('late')), () => c.store.deleteById('late_0')]) assert.throws(action)
       await rejected(c.store.clear())
@@ -610,7 +611,7 @@ const tests = [
       c.store.put(value('ready'))
       await c.store.flush()
     }, { open: false, onHandle(c, role, db) {
-      if (role === 'metadata') held = gate(c, db, 'get')
+      if (role === 'metadata') readGate.resolve(gate(c, db, 'get'))
     } })
     const cleanupFailure = new Error('Opening cleanup failed')
     await withStore('W12-cleanup', async c => {

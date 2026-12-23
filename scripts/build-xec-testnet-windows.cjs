@@ -42,6 +42,18 @@ function buildWindows(output) {
         filter: file => !['node_modules', '.git', '.quasar', 'dist'].includes(path.basename(file)),
       })
     }
+    // The Vue lint plugin reads each SFC block separately. Normalize staged
+    // Vue source so Git's Windows checkout conversion cannot split its EOLs.
+    for (const entry of fs.readdirSync(path.join(source, 'src'), {
+      recursive: true, withFileTypes: true,
+    })) {
+      if (!entry.isFile() || !entry.name.endsWith('.vue')) continue
+      const file = path.join(entry.parentPath, entry.name)
+      const contents = fs.readFileSync(file, 'utf8')
+      if (contents.includes('\r')) {
+        fs.writeFileSync(file, contents.replaceAll(/\r+\n|\r/g, '\n'), 'utf8')
+      }
+    }
     fs.symlinkSync(modules, dependencies, 'junction')
     execFileSync(process.execPath, [
       path.join(dependencies, '@quasar/app-webpack/bin/quasar'),

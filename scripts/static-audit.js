@@ -65,7 +65,7 @@ checkAbsent(
 
 checkAbsent(
   'old one-XPI raw-unit literals are absent from application TypeScript/Vue source',
-  /1_000_000|1000000/,
+  /\b(?:1_000_000|1000000)n?\b/,
   ['src'],
   ['.ts', '.vue'],
 )

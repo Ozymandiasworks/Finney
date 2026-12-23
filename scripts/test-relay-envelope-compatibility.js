@@ -1,38 +1,24 @@
 const assert = require('assert')
 const fs = require('fs')
-const path = require('path')
-const vm = require('vm')
-const { createRequire } = require('module')
 const { randomBytes } = require('crypto')
 const ts = require('typescript')
 const { PrivateKey, crypto } = require('bitcore-lib-xec')
 const { Message, MessageSet, Stamp } = require('../src/cashweb/relay/relay_pb')
 
-function loadTs(relative, overrides = {}) {
-  const sourcePath = path.join(__dirname, '..', relative)
-  const compiled = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
+// Transpile the entry points and their transitive TypeScript imports.
+require.extensions['.ts'] = (module, filename) => {
+  const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
       target: ts.ScriptTarget.ES2019,
       esModuleInterop: true,
     },
   }).outputText
-  const exportsObject = {}
-  const sourceRequire = createRequire(sourcePath)
-  vm.runInNewContext(compiled, {
-    exports: exportsObject,
-    require: request => overrides[request] || sourceRequire(request),
-    Buffer,
-    Uint8Array,
-  })
-  return exportsObject
+  module._compile(compiled, filename)
 }
 
-const cryptoModule = loadTs('src/cashweb/relay/crypto.ts')
-const { PayloadConstructor } = cryptoModule
-const { messageMixin } = loadTs('src/cashweb/relay/extension.ts', {
-  './crypto': cryptoModule,
-})
+const { PayloadConstructor } = require('../src/cashweb/relay/crypto.ts')
+const { messageMixin } = require('../src/cashweb/relay/extension.ts')
 
 function makeLegacyMessage() {
   const sender = new PrivateKey()

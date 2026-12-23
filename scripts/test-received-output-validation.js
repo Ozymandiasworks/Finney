@@ -3,7 +3,7 @@ const fs = require('fs')
 const Module = require('module')
 const path = require('path')
 const ts = require('typescript')
-const { PrivateKey, PublicKey, crypto } = require('bitcore-lib-xec')
+const { PrivateKey, PublicKey, Script, crypto } = require('bitcore-lib-xec')
 
 const root = path.join(__dirname, '..')
 process.env.NODE_PATH = root
@@ -33,28 +33,18 @@ const output = {
   privKey: privateKey,
 }
 
-function clientFor(utxos) {
-  return {
-    wallet: {
-      chronikClient: {
-        address(address) {
-          assert.strictEqual(address, output.address)
-          return {
-            async utxos() {
-              return { utxos }
-            },
-          }
-        },
+const outputScript = Script.buildPublicKeyHashOut(output.address).toHex()
+
+async function validate(utxos, responseScript = outputScript) {
+  const wallet = {
+    chronikClient: {
+      address(address) {
+        assert.strictEqual(address, output.address)
+        return { utxos: async () => ({ outputScript: responseScript, utxos }) }
       },
     },
   }
-}
-
-async function validate(utxos) {
-  return RelayClient.prototype.validateReceivedOutput.call(
-    clientFor(utxos),
-    output,
-  )
+  return testRelay(wallet, {}).validateReceivedOutput(output, wallet)
 }
 
 const networkName = 'testnet'
@@ -356,6 +346,8 @@ async function validateRebindDuringReceiptLookupStopsPayloadFetch() {
   ])
   assert.strictEqual(wrongAmount, null)
 
+  await assert.rejects(validate([], '51'), /Unexpected received output script/)
+
   const mempool = await validate([
     {
       outpoint: { txid: output.txId, outIdx: output.outputIndex },
@@ -366,7 +358,9 @@ async function validateRebindDuringReceiptLookupStopsPayloadFetch() {
   assert(mempool)
   assert.strictEqual(mempool.confirmed, false)
 
-  console.log('PASS: received outputs require exact Chronik outpoint and value')
+  console.log(
+    'PASS: received outputs require exact Chronik script, outpoint and value',
+  )
   validateStoredStampPositions()
   console.log('PASS: stored received stamp positions and historical fallback')
 

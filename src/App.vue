@@ -302,7 +302,11 @@ export default defineComponent({
             hideHistoryLoading()
             return
           }
-          errorNotify(new Error(this.$t('profileDialog.unableContactRelay')))
+          // A paired offline wallet can read its inbox without republishing
+          // its public profile. Keep that optional failure in the log.
+          if (window.offlineReceiptOwner !== myAddress.toCashAddress()) {
+            errorNotify(new Error(this.$t('profileDialog.unableContactRelay')))
+          }
         }
       })
     },

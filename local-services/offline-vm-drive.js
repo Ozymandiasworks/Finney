@@ -45,6 +45,10 @@ async function inspect(id) {
 async function readCode(profile, select, decode) {
   const machine = await chooseMachine(select)
   if (!machine) return null
+  return readSelectedCode(profile, machine, decode)
+}
+
+async function readSelectedCode(profile, machine, decode) {
   await inspect(machine.id)
   const directory = await fs.mkdtemp(path.join(profile, 'vm-screen-'))
   const image = path.join(directory, 'frame.png')
@@ -143,4 +147,4 @@ async function restore(profile, state) {
   await forgetImage(profile, state.current)
   await forgetImage(profile, state.pending)
 }
-module.exports = { chooseMachine, inspect, execute, readCode, read, connect, present, restore }
+module.exports = { chooseMachine, inspect, execute, readCode, readSelectedCode, read, connect, present, restore }

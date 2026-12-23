@@ -20,6 +20,12 @@ if (process.env.FINNEY_PACKAGED_MAILBOX_PORT && location.href.split('#')[0] === 
       manageDrive: peer => ipcRenderer.invoke('finney-manage-vm-drive', host, peer),
     })
   }
+  if (process.platform === 'win32' && !owner && !host) {
+    contextBridge.exposeInMainWorld('finneyContactScan', {
+      read: address => ipcRenderer.invoke('finney-scan-vm-contact', address),
+      pair: (id, owner, peer) => ipcRenderer.invoke('finney-pair-vm-contact', { id, owner, peer }),
+    })
+  }
   if (process.platform === 'win32') contextBridge.exposeInMainWorld('pairOfflineInbox', (file, owner, peer, sha256, role) =>
     ipcRenderer.invoke('finney-pair-offline-inbox', { file: webUtils.getPathForFile(file), owner, peer, sha256, role }))
 } else if (process.env.FINNEY_TESTNET_BUILD === '1' && process.env.FINNEY_PAIRED_OFFLINE_HISTORY === '1') {

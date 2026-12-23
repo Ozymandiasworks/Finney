@@ -40,13 +40,24 @@ async function choose(profile, { owner, peer, file, sha256, role = 'offline' }, 
   if (bytes.length > maxCardBytes || digest(bytes) !== sha256 || card.address !== peer ||
       card.format !== 'finney-public-contact-v1') throw Error('The reviewed public contact changed')
   const pair = { version: 1, owner, card: sha256, role, ...(role === 'offline' && { folder: path.dirname(file) }) }
+  return savePair(profile, pair, peer, bytes, confirm)
+}
+
+async function saveScannedHost(profile, { owner, peer, bytes }, confirm, isCurrent) {
+  if (!address.test(owner) || !address.test(peer) || owner === peer) throw Error('Invalid pairing addresses')
+  const pair = { version: 1, owner, card: digest(bytes), role: 'host' }
+  return savePair(profile, pair, peer, bytes, confirm, isCurrent)
+}
+
+async function savePair(profile, pair, peer, bytes, confirm, isCurrent = () => true) {
   const settings = environment(profile, pair)
-  if (!await confirm({ owner, peer, role, folder: settings.FINNEY_PAIRED_CONFIRMED_INBOX })) return false
-  if (role === 'host') await fs.promises.mkdir(settings.FINNEY_PAIRED_CONFIRMED_INBOX, { recursive: true })
+  if (!await confirm({ owner: pair.owner, peer, role: pair.role, folder: settings.FINNEY_PAIRED_CONFIRMED_INBOX }) || !isCurrent()) return false
+  if (pair.role === 'host') await fs.promises.mkdir(settings.FINNEY_PAIRED_CONFIRMED_INBOX, { recursive: true })
   const cardFile = settings.FINNEY_PAIRED_CONTACT_FILE
   await fs.promises.mkdir(path.dirname(cardFile), { recursive: true })
   // A complete contact must be available before switching this profile to it.
   await replace(cardFile, bytes)
+  if (!isCurrent()) return false
   await replace(path.join(profile, filename), JSON.stringify(pair) + '\n')
   return true
 }
@@ -59,4 +70,4 @@ async function replace(file, bytes) {
   } finally { await fs.promises.rm(temporary, { force: true }) }
 }
 
-module.exports = { read, choose }
+module.exports = { read, choose, saveScannedHost }

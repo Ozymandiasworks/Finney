@@ -108,15 +108,20 @@ async function manageVmDrive(context, select) {
   }
   const machine = await vmDrive.chooseMachine(names => select('Choose the VM running the paired offline wallet.', names, peer))
   if (!machine) return null
+  const drive = await selectVmDrive(machine, select)
+  if (!drive) return null
+  await vmDrive.connect(profile, machine, drive, settings, peer)
+  await deliverToConnectedVm(context)
+  return 'connected'
+}
+
+async function selectVmDrive(machine, select) {
   const slots = await vmDrive.inspect(machine.id)
   if (!slots.length) throw Error('No optical drive available.')
   const index = await select('Use this optical drive for automatic delivery?', slots.map(s => s.controller + ' ' + s.port + ':' + s.device),
     machine.name + '\n' + slots.map(s => s.controller + ' ' + s.port + ':' + s.device + ' · ' + s.medium).join('\n') +
     '\nFinney will update the disc with this contact’s encrypted messages, receipts and funding while the host wallet is open. Choose Offline VM delivery again to restore the original disc.')
-  if (!slots[index]) return null
-  await vmDrive.connect(profile, machine, slots[index], settings, peer)
-  await deliverToConnectedVm(context)
-  return 'connected'
+  return slots[index] || null
 }
 
 function reviewedDirectory(profile, settings) {
@@ -283,4 +288,4 @@ async function collectPendingReplies(context) {
 }
 
 module.exports = { walletChain, localTransferRelay, checkPair, readVmCode: vmDrive.readCode, reviewPairedReply,
-  approvePairedReply, collectPendingReplies, prepareWalletDeliveries, vmDrive, deliverToConnectedVm, manageVmDrive }
+  approvePairedReply, collectPendingReplies, prepareWalletDeliveries, vmDrive, deliverToConnectedVm, manageVmDrive, selectVmDrive }

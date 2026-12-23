@@ -138,6 +138,14 @@ export default {
     openFile: 'Open Finney contact file',
     pairedContact: 'Contact from your paired wallet',
     pairOfflineInbox: 'Pair offline inbox with this contact',
+    scanOfflineContact: 'Scan offline VM contact',
+    pairAndDeliverContact: 'Pair and deliver my contact',
+    scanContactFailed:
+      'Could not read a signed public contact. Wake the guest display, show its public contact code, and retry.',
+    contactDelivered:
+      'Pairing saved and your public contact sent to the guest disc. Reopen Finney to use paired chat.',
+    contactDeliveryPending:
+      'Pairing saved. Reopen Finney and check Offline VM delivery in this conversation.',
     pairAsHost: 'Pair as the online host',
     hostPairSaved:
       'Host pairing saved. Reopen this wallet to queue paid messages for the offline contact.',

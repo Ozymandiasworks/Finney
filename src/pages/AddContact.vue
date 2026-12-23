@@ -23,7 +23,18 @@
               no-caps
               class="q-mt-sm"
               :label="$t('newContactDialog.openFile')"
+              :disable="scanBusy || pairBusy"
               @click="fileInput?.click()"
+            />
+            <q-btn
+              v-if="canScanContact && !pairSaved"
+              flat
+              no-caps
+              class="q-mt-sm"
+              :label="$t('newContactDialog.scanOfflineContact')"
+              :loading="scanBusy"
+              :disable="pairBusy"
+              @click="scanContact"
             />
             <input
               ref="fileInput"
@@ -34,6 +45,9 @@
             />
             <div v-if="fileError" class="text-negative" role="alert">
               {{ $t('newContactDialog.invalidFile') }}
+            </div>
+            <div v-if="scanError" class="text-negative" role="alert">
+              {{ $t('newContactDialog.scanContactFailed') }}
             </div>
           </template>
         </q-card-section>
@@ -71,6 +85,14 @@
           </q-card-section>
           <q-card-section v-else-if="contact" class="q-py-none">
             <q-btn
+              v-if="scannedContact && canAddContact && !pairSaved"
+              flat
+              no-caps
+              :disable="pairBusy || scanBusy"
+              :label="$t('newContactDialog.pairAndDeliverContact')"
+              @click="pairScannedContact"
+            />
+            <q-btn
               v-if="reviewedFile && canAddContact && !pairSaved"
               flat
               no-caps
@@ -89,7 +111,11 @@
             <p v-if="pairSaved" role="status">
               {{
                 $t(
-                  pairSaved === 'host'
+                  scannedPair === 'delivered'
+                    ? 'newContactDialog.contactDelivered'
+                    : scannedPair === 'paired'
+                    ? 'newContactDialog.contactDeliveryPending'
+                    : pairSaved === 'host'
                     ? 'newContactDialog.hostPairSaved'
                     : 'newContactDialog.pairSaved',
                 )
@@ -116,7 +142,7 @@
         <q-card-actions align="right">
           <q-btn label="Cancel" color="negative" @click="cancel" />
           <q-btn
-            :disable="!canAddContact"
+            :disable="!canAddContact || scanBusy || pairBusy"
             label="Add"
             color="primary"
             @click="addContact()"
@@ -160,6 +186,10 @@ export default defineComponent({
       pairSaved: null as 'offline' | 'host' | null,
       pairBusy: false,
       pairError: false,
+      scanBusy: false,
+      scanError: false,
+      scannedContact: null as string | null,
+      scannedPair: null as 'paired' | 'delivered' | null,
     }
   },
   setup() {
@@ -173,6 +203,9 @@ export default defineComponent({
     }
   },
   computed: {
+    canScanContact(): boolean {
+      return !!window.finneyContactScan && !!this.$wallet?.myAddress
+    },
     canAddContact(): boolean {
       return this.contact !== null && this.resolvedAddress?.isCurrent() === true
     },
@@ -181,6 +214,51 @@ export default defineComponent({
     this.lookupGeneration += 1
   },
   methods: {
+    async scanContact() {
+      const scan = window.finneyContactScan
+      const owner = this.$wallet?.myAddress?.toCashAddress()
+      if (!scan || !owner || this.scanBusy || this.pairBusy) return
+      const generation = this.lookupGeneration
+      this.scanBusy = true
+      this.scanError = false
+      this.scannedContact = null
+      const current = () =>
+        generation === this.lookupGeneration &&
+        owner === this.$wallet?.myAddress?.toCashAddress()
+      try {
+        const result = await scan.read(owner)
+        if (!result || !current()) return
+        const record = readContactFile(result.text, true)
+        await this.lookupAddress(record.address, record)
+        if (this.lookupGeneration === generation + 1 && this.canAddContact)
+          this.scannedContact = result.id
+      } catch {
+        if (current()) this.scanError = true
+      } finally {
+        this.scanBusy = false
+      }
+    },
+    async pairScannedContact() {
+      const scan = window.finneyContactScan
+      const id = this.scannedContact
+      const contact = this.resolvedAddress
+      const owner = this.$wallet?.myAddress?.toCashAddress()
+      if (!scan || !id || !owner || !contact?.isCurrent() || this.pairBusy)
+        return
+      this.pairBusy = true
+      this.pairError = false
+      try {
+        const outcome = await scan.pair(id, owner, contact.canonical)
+        if (outcome && contact.isCurrent()) {
+          this.pairSaved = 'host'
+          this.scannedPair = outcome
+        }
+      } catch {
+        if (contact.isCurrent()) this.pairError = true
+      } finally {
+        this.pairBusy = false
+      }
+    },
     async pairInbox(role: 'offline' | 'host') {
       const reviewed = this.reviewedFile
       const contact = this.resolvedAddress
@@ -277,6 +355,9 @@ export default defineComponent({
       this.pairSaved = null
       this.pairError = false
       const input = newAddress.trim()
+      this.scanError = false
+      this.scannedContact = null
+      this.scannedPair = null
       const generation = ++this.lookupGeneration
       this.contact = null
       this.resolvedAddress = null
@@ -330,7 +411,14 @@ export default defineComponent({
       }
     },
     addContact() {
-      if (!this.canAddContact || !this.contact || !this.resolvedAddress) return
+      if (
+        !this.canAddContact ||
+        !this.contact ||
+        !this.resolvedAddress ||
+        this.scanBusy ||
+        this.pairBusy
+      )
+        return
 
       const { canonical } = this.resolvedAddress
       this.addContactToStore({ address: canonical, contact: this.contact })

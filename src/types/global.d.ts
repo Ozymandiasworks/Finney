@@ -23,6 +23,14 @@ declare global {
         state: 'cancelled' | 'submitted' | 'confirmed' | 'submission-unknown'
       } | null>
     }
+    finneyContactScan?: {
+      read(owner: string): Promise<{ id: string; text: string } | null>
+      pair(
+        id: string,
+        owner: string,
+        peer: string,
+      ): Promise<'paired' | 'delivered' | null>
+    }
     pairOfflineInbox?: (
       file: File,
       owner: string,

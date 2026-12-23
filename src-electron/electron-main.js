@@ -17,6 +17,7 @@ import {
 } from 'electron'
 import path from 'path'
 import fs from 'fs'
+import { createHash, randomUUID } from 'node:crypto'
 import Badge from 'electron-windows-badge'
 import { verifyPrivateStateRuntime, verifySignalRuntime } from './signal-runtime'
 import signalIpc from './signal-ipc'
@@ -27,6 +28,7 @@ import testnetProfile from './testnet-profile'
 import inboxService from './local-inbox'
 import offlinePairing from './offline-pairing'
 import appDocument from './app-document'
+import { verifyScannedContact } from '../src/cashweb/relay/contact-file.ts'
 
 const { registerSignalIpc } = signalIpc
 
@@ -128,6 +130,69 @@ if (bundledTestnetUi && packagedMailboxPort) {
     event.returnValue = admitted(event) && process.env.FINNEY_PAIRED_OFFLINE_HISTORY === '0'
       ? process.env.FINNEY_PAIRED_WALLET_ADDRESS || '' : ''
   })
+  if (process.platform === 'win32') {
+    const profile = app.getPath('userData')
+    let scan
+    const available = event => admitted(event) && new URL(event.senderFrame.url).hash === '#/add-contact' &&
+      !process.env.FINNEY_PAIRED_OFFLINE_HISTORY && !offlinePairing.read(profile)
+    const select = async (event, title, message, buttons, detail) => {
+      if (!available(event)) return -1
+      const answer = await dialog.showMessageBox(mainWindow, {
+        type: 'question', title, message, detail,
+        buttons: ['Cancel', ...buttons], cancelId: 0, defaultId: 0, noLink: true,
+      })
+      return available(event) ? answer.response - 1 : -1
+    }
+    ipcMain.handle('finney-scan-vm-contact', (event, owner) => withDrive(async () => {
+      if (!available(event) || !/^ectest:[a-z0-9]{42}$/.test(owner)) throw Error('Open Add Contact in an unpaired wallet.')
+      scan = undefined
+      const { review } = hostReplyContext(null, profile)
+      if (await review.vmDrive.read(profile)) throw Error('Restore the previously selected optical drive first.')
+      const machine = await review.vmDrive.chooseMachine(names => select(event, 'Scan offline contact',
+        'Which VM is displaying its public contact code?', names,
+        'Finney reads one screen image from the selected network-disabled VM.'))
+      if (!machine || !available(event)) return null
+      const { readQr } = __non_webpack_require__(path.join(process.resourcesPath, 'inbox/contact-reader/decode.cjs'))
+      const text = await review.vmDrive.readSelectedCode(profile, machine, readQr)
+      if (!available(event)) return null
+      const peer = verifyScannedContact(text)
+      if (owner === peer) throw Error('Choose the other wallet’s public contact.')
+      const id = randomUUID()
+      scan = { id, owner, peer, bytes: Buffer.from(text, 'utf8'), machine, frame: event.senderFrame }
+      return { id, text }
+    }))
+    ipcMain.handle('finney-pair-vm-contact', (event, { id, owner, peer }) => withDrive(async () => {
+      const current = scan
+      if (!available(event) || !current || current.id !== id || current.frame !== event.senderFrame ||
+          current.owner !== owner || current.peer !== peer) throw Error('Scan and review this contact again.')
+      const context = hostReplyContext(null, profile)
+      const { review } = context
+      if (await review.vmDrive.read(profile)) throw Error('Restore the previously selected optical drive first.')
+      const drive = await review.selectVmDrive(current.machine, (message, buttons, detail) =>
+        select(event, 'Offline VM delivery', message, buttons, detail))
+      if (!drive) return null
+      const fingerprint = createHash('sha256').update(current.bytes).digest('hex')
+      const saved = await offlinePairing.saveScannedHost(profile, current, async () =>
+        await select(event, 'Pair with an offline wallet', 'Pair as the host and deliver your public contact?', ['Pair inbox'],
+          'Your receiving address: ' + owner + '\nPaired contact: ' + peer + '\nContact fingerprint: ' + fingerprint +
+          '\n\n' + current.machine.name + ' · ' + drive.controller + ' ' + drive.port + ':' + drive.device +
+          ' · ' + drive.medium + '\n\nThe guest can review your public contact on the delivery disc. Reopen this wallet to use the paired chat controls.') === 0,
+        () => available(event))
+      if (!saved) return null
+      scan = undefined
+      try {
+        if (!admitted(event) || new URL(event.senderFrame.url).hash !== '#/add-contact') return 'paired'
+        const settings = offlinePairing.read(profile)
+        await review.checkPair(settings, owner, peer)
+        await review.vmDrive.connect(profile, current.machine, drive, settings, peer)
+        await review.deliverToConnectedVm({ ...context, settings })
+        return 'delivered'
+      } catch {
+        console.warn('Finney saved the host pairing but could not deliver its public contact.')
+        return 'paired'
+      }
+    }))
+  }
   if (process.platform === 'win32') ipcMain.handle('finney-manage-vm-drive', (event, owner, peer) => withDrive(async () => {
     const profile = app.getPath('userData')
     const settings = offlinePairing.read(profile)
@@ -180,7 +245,7 @@ if (bundledTestnetUi && packagedMailboxPort) {
       })
     } finally { readingReply = false }
   })
-  if (process.platform === 'win32') ipcMain.handle('finney-pair-offline-inbox', async (event, selection) => {
+  if (process.platform === 'win32') ipcMain.handle('finney-pair-offline-inbox', (event, selection) => withDrive(async () => {
     if (!admitted(event)) throw Error('Wallet page required')
     return offlinePairing.choose(app.getPath('userData'), selection, async ({ owner, peer, role, folder }) => {
       const host = role === 'host'
@@ -194,7 +259,7 @@ if (bundledTestnetUi && packagedMailboxPort) {
       })
       return result.response === 1 && admitted(event)
     })
-  })
+  }))
 }
 const nativeIconSmall = nativeImage
   .createFromPath(getIconPNGPath())

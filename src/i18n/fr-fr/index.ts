@@ -138,6 +138,14 @@ export default {
     openFile: 'Ouvrir un fichier de contact Finney',
     invalidFile: 'Finney n’a pas pu vérifier ce fichier de contact.',
     pairOfflineInbox: 'Associer la boîte de réception hors ligne à ce contact',
+    scanOfflineContact: 'Scanner le contact de la VM hors ligne',
+    pairAndDeliverContact: 'Associer et transmettre mon contact',
+    scanContactFailed:
+      'Impossible de lire un contact public signé. Réveillez l’écran de la VM, affichez le code de contact et réessayez.',
+    contactDelivered:
+      'Association enregistrée et contact public transmis au disque de la VM. Rouvrez Finney pour accéder à la conversation associée.',
+    contactDeliveryPending:
+      'Association enregistrée. Rouvrez Finney et vérifiez la livraison à la VM hors ligne dans cette conversation.',
     pairAsHost: 'Associer ce portefeuille comme hôte en ligne',
     hostPairSaved:
       'Association enregistrée. Rouvrez ce portefeuille pour préparer les messages payants pour le contact hors ligne.',
